@@ -109,12 +109,8 @@ is_calendar_primary BOOLEAN  -- which admin's token is used for sync
 - `repeat_until` can be passed on series update to delete future sessions beyond a date
 
 ### Google Calendar Sync
-- Sync pulls from "קליניקה" calendar, matches event summary → therapist by `calendar_name`
-- **Cancelled sessions never get their start/end time updated** (prevents duplicate key bug when event was rescheduled in Google)
-- `rows` deduped by `event_id` in JS before any DB work
-- INSERT uses `ON CONFLICT (google_event_id) DO NOTHING`
-- Phase 1 uses `DISTINCT ON (event_id)` to match at most one DB session per Google event
-- Sync window: past 365d, future 180d
+- **One-directional only: app → Google.** Sessions are pushed to Google on create/update/cancel, and via the "דחוף לגוגל" button (`/push`). There is no pull from Google — `POST /sync` is deprecated (410). This prevents events cancelled/changed in the app from being resurrected by a Google pull.
+- Push matches the "קליניקה" calendar; event summary = therapist name
 
 ### Billing
 - Tiered hourly rates from `rate_tiers` table
@@ -158,8 +154,9 @@ CLIENT_ORIGIN
 - `POST /:id/waive` — waive cancelled_charged fee
 
 ### Calendar (`/api/calendar`) — admin only
-- `POST /sync` — pull from Google → DB
-- `POST /push` — push unsynced DB sessions → Google
+- **Sync is one-directional: app → Google only. Google is a destination, not a source.**
+- `POST /sync` — DEPRECATED. Returns 410 Gone. The old Google→DB pull was removed because it resurrected sessions cancelled/changed in the app.
+- `POST /push` — push unsynced DB sessions → Google (also runs automatically on create/update/cancel)
 - `POST /event` — create single event in Google
 - `POST /deduplicate` — remove duplicate sessions
 

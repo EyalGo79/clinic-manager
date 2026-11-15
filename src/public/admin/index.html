@@ -160,11 +160,11 @@
               🧹 נקה כפילויות
             </button>
             <button class="btn btn-primary btn-sm" onclick="syncCalendar()" id="syncBtn">
-              🔄 סנכרן עכשיו
+              🔄 דחוף לגוגל
             </button>
           </div>
         </div>
-        <div id="syncStatus" style="font-size:13px;color:#718096;">לא בוצע סינק עדיין</div>
+        <div id="syncStatus" style="font-size:13px;color:#718096;">הסינכרון חד-כיווני: מהאפליקציה לגוגל</div>
       </div>
 
     </div>
@@ -586,28 +586,22 @@
     const btn = document.getElementById('syncBtn');
     const status = document.getElementById('syncStatus');
     btn.disabled = true;
-    btn.textContent = '⏳ מסנכרן...';
+    btn.textContent = '⏳ דוחף לגוגל...';
     try {
-      const [syncRes, pushRes] = await Promise.all([
-        fetch('/api/calendar/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then(r => r.json()),
-        fetch('/api/calendar/push', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then(r => r.json()),
-      ]);
-      if (syncRes.success) {
-        const dedupeRes = await fetch('/api/calendar/deduplicate', { method: 'POST' }).then(r => r.json());
-        const removedMsg = dedupeRes.removed > 0 ? `, נוקו ${dedupeRes.removed} כפילויות` : '';
-        status.textContent = `סונכרן בהצלחה — יובאו ${syncRes.imported}, נדחפו ${pushRes.pushed ?? 0}${removedMsg}`;
-        status.style.color = '#276749';
-        loadTodaySessions();
-      } else {
-        status.textContent = 'שגיאה בסינק: ' + (syncRes.error || 'לא ידוע');
-        status.style.color = '#e53e3e';
-      }
+      // סינכרון חד-כיווני: דוחפים לגוגל בלבד (פגישות שטרם נדחפו), ומנקים כפילויות.
+      // אין יותר משיכה מגוגל — גוגל הוא יעד, לא מקור.
+      const pushRes = await fetch('/api/calendar/push', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then(r => r.json());
+      const dedupeRes = await fetch('/api/calendar/deduplicate', { method: 'POST' }).then(r => r.json());
+      const removedMsg = dedupeRes.removed > 0 ? `, נוקו ${dedupeRes.removed} כפילויות` : '';
+      status.textContent = `נדחפו ${pushRes.pushed ?? 0} פגישות לגוגל${removedMsg}`;
+      status.style.color = '#276749';
+      loadTodaySessions();
     } catch (e) {
       status.textContent = 'שגיאת רשת';
       status.style.color = '#e53e3e';
     }
     btn.disabled = false;
-    btn.textContent = '🔄 סנכרן עכשיו';
+    btn.textContent = '🔄 דחוף לגוגל';
   }
 
   async function deduplicateSessions() {
