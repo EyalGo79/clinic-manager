@@ -199,8 +199,12 @@
     const filterSel = document.getElementById('filterTherapist');
     const formSel = document.getElementById('fTherapist');
     therapists.forEach(t => {
+      // מסנן-העל מציג את כל המטפלים (כולל לא-אקטיביים עם פגישות עבר)
       filterSel.add(new Option(t.name, t.id));
-      formSel.add(new Option(t.name, t.id));
+      // רשימת פגישה חדשה — רק מטפלים אקטיביים (ולא מנהל)
+      if (t.active && !t.is_admin) {
+        formSel.add(new Option(t.name, t.id));
+      }
     });
     // טען slots לכל מטפל
     await Promise.all(therapists.map(async t => {
