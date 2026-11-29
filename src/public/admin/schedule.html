@@ -198,7 +198,10 @@
     therapists = await res.json();
     const filterSel = document.getElementById('filterTherapist');
     const formSel = document.getElementById('fTherapist');
-    therapists.forEach(t => {
+    // סדר תצוגה: מטפלים שהם גם אדמין (למשל דניאל) ראשונים, השאר בסדר המקורי (אלפביתי מה-API).
+    // ממיינים עותק בלבד — ה-array המקורי therapists נשאר כפי שהוא כי therapistColor() ממפה לפיו.
+    const ordered = [...therapists].sort((a, b) => (b.is_admin ? 1 : 0) - (a.is_admin ? 1 : 0));
+    ordered.forEach(t => {
       // מסנן-העל מציג את כל המטפלים (כולל לא-אקטיביים עם פגישות עבר)
       filterSel.add(new Option(t.name, t.id));
       // רשימת פגישה חדשה — רק מטפלים אקטיביים. אדמין שהוא גם מטפל (למשל דניאל,
