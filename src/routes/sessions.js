@@ -17,15 +17,19 @@ function israelOffsetMinutes(date) {
   return Math.round((il - utc) / 60000);
 }
 
-// מקדם instant ב-7 ימים תוך שמירה על אותה שעת-קיר בישראל.
-// הוספת 7*24 שעות שומרת על instant קבוע ב-UTC, אבל אם חל מעבר שעון בין שתי הנקודות
+// מקדם instant ב-N שבועות תוך שמירה על אותה שעת-קיר בישראל.
+// הוספת weeks*7*24 שעות שומרת על instant קבוע ב-UTC, אבל אם חל מעבר שעון בין שתי הנקודות
 // שעת-הקיר בישראל תזוז בשעה — לכן מתקנים לפי הפרש ה-offset.
-function addWeekIsrael(date) {
+function addWeeksIsrael(date, weeks = 1) {
   const before = israelOffsetMinutes(date);
-  const naive  = new Date(date.getTime() + 7 * 24 * 60 * 60 * 1000);
+  const naive  = new Date(date.getTime() + weeks * 7 * 24 * 60 * 60 * 1000);
   const after  = israelOffsetMinutes(naive);
   // אם ישראל עברה מ-UTC+2 ל-UTC+3 (after>before), שעת-הקיר קפצה קדימה → נחזיר אחורה.
   return new Date(naive.getTime() - (after - before) * 60000);
+}
+// שבוע בודד — שמירה על קריאות קיימות.
+function addWeekIsrael(date) {
+  return addWeeksIsrael(date, 1);
 }
 
 // בדיקת חפיפה + בופר — מחזיר { type, conflict } או null.
@@ -315,6 +319,12 @@ router.put('/:id', isAdminOrTherapist, async (req, res) => {
         [session.series_id]
       );
       const seriesGoogleId = seriesRes.rows[0]?.google_event_id;
+      // שמר על תדירות הסדרה (שבועי/דו-שבועי) ביצירה המחודשת בגוגל
+      const intervalRes = await pool.query(
+        `SELECT interval_weeks FROM sessions WHERE series_id = $1 ORDER BY start_time LIMIT 1`,
+        [session.series_id]
+      );
+      const seriesInterval = intervalRes.rows[0]?.interval_weeks || 1;
       const therapistRes2 = await pool.query('SELECT name FROM therapists WHERE id = $1', [session.therapist_id]);
       // מצא את התאריך האחרון בסדרה
       const lastRes = await pool.query(
@@ -328,6 +338,7 @@ router.put('/:id', isAdminOrTherapist, async (req, res) => {
         newEndTime: new Date(new Date(futureRes.rows[0]?.start_time || newStart).getTime() + durationMs).toISOString(),
         repeatUntil: lastOcc ? new Date(lastOcc.start_time).toISOString().slice(0, 10) : null,
         therapistName: therapistRes2.rows[0]?.name,
+        intervalWeeks: seriesInterval,
       });
       // עדכן google_event_id על הפגישה הראשונה בסדרה העתידית
       if (newGoogleId && futureRes.rows[0]) {
@@ -374,11 +385,16 @@ router.put('/:id', isAdminOrTherapist, async (req, res) => {
   }
 });
 
-// POST /api/sessions/recurring — יצירת סדרת פגישות שבועיות
+// POST /api/sessions/recurring — יצירת סדרת פגישות חוזרות (שבועי/דו-שבועי)
 router.post('/recurring', isAdminOrTherapist, async (req, res) => {
   const { therapist_id, start_time, end_time, notes, repeat_until, force } = req.body;
   if (!therapist_id || !start_time || !end_time || !repeat_until) {
     return res.status(400).json({ error: 'therapist_id, start_time, end_time ו-repeat_until הם חובה' });
+  }
+  // interval_weeks: 1=שבועי (ברירת מחדל), 2=דו-שבועי
+  const intervalWeeks = parseInt(req.body.interval_weeks, 10) || 1;
+  if (![1, 2].includes(intervalWeeks)) {
+    return res.status(400).json({ error: 'interval_weeks חייב להיות 1 או 2' });
   }
   if (req.user.role === 'therapist' && req.user.id !== parseInt(therapist_id, 10)) {
     return res.status(403).json({ error: 'אין הרשאה' });
@@ -397,7 +413,7 @@ router.post('/recurring', isAdminOrTherapist, async (req, res) => {
     return res.status(400).json({ error: 'תאריך הסיום חייב להיות אחרי תאריך ההתחלה' });
   }
 
-  // בנה רשימת כל המועדים השבועיים — מקדמים שבוע תוך שמירה על שעת-הקיר בישראל
+  // בנה רשימת כל המועדים — מקדמים לפי התדירות תוך שמירה על שעת-הקיר בישראל
   const duration = end - start;
   const occurrences = [];
   let cur = new Date(start);
@@ -405,7 +421,7 @@ router.post('/recurring', isAdminOrTherapist, async (req, res) => {
     const occStart = new Date(cur);
     const occEnd = new Date(cur.getTime() + duration);
     occurrences.push({ start: occStart, end: occEnd });
-    cur = addWeekIsrael(cur);
+    cur = addWeeksIsrael(cur, intervalWeeks);
   }
 
   if (occurrences.length === 0) {
@@ -440,6 +456,7 @@ router.post('/recurring', isAdminOrTherapist, async (req, res) => {
     start_time: occurrences[0].start,
     end_time: occurrences[0].end,
     repeat_until: repeat_until,
+    interval_weeks: intervalWeeks,
   });
 
   const inserted = [];
@@ -447,10 +464,10 @@ router.post('/recurring', isAdminOrTherapist, async (req, res) => {
     const occ = occurrences[i];
     const googleId = i === 0 ? recurringGoogleId : null;
     const result = await pool.query(
-      `INSERT INTO sessions (therapist_id, start_time, end_time, notes, series_id, google_event_id)
-       VALUES ($1, $2, $3, $4, $5, $6)
+      `INSERT INTO sessions (therapist_id, start_time, end_time, notes, series_id, google_event_id, interval_weeks)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
        RETURNING *`,
-      [therapist_id, occ.start, occ.end, notes || null, seriesId, googleId]
+      [therapist_id, occ.start, occ.end, notes || null, seriesId, googleId, intervalWeeks]
     );
     inserted.push(result.rows[0]);
   }

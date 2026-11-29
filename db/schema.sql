@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   cancellation_waived BOOLEAN DEFAULT false, -- המנהל פטר מחיוב
   notes TEXT,
   series_id UUID,
+  interval_weeks INTEGER NOT NULL DEFAULT 1, -- 1=שבועי, 2=דו-שבועי
   original_end_time TIMESTAMP,
   created_at TIMESTAMP DEFAULT NOW()
 );

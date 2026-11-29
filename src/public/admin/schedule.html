@@ -107,11 +107,16 @@
       <div class="form-group" style="margin-bottom:10px;">
         <label style="display:flex;align-items:center;gap:8px;font-weight:600;cursor:pointer;">
           <input type="checkbox" id="fRecurring" onchange="toggleRecurring()">
-          חזרה שבועית
+          חזרה
         </label>
       </div>
       <div id="recurringExtra" style="display:none;" class="form-group">
-        <label>עד תאריך</label>
+        <label>תדירות</label>
+        <select class="form-control" id="fInterval">
+          <option value="1">כל שבוע</option>
+          <option value="2">כל שבועיים</option>
+        </select>
+        <label style="margin-top:8px;">עד תאריך</label>
         <input type="date" class="form-control" id="fRepeatUntil">
       </div>
     </div>
@@ -433,6 +438,8 @@
     document.getElementById('fRecurring').checked = false;
     document.getElementById('recurringExtra').style.display = 'none';
     document.getElementById('recurringSection').style.display = '';
+    document.getElementById('fInterval').value = '1';
+    document.getElementById('fRepeatUntil').value = '';
     document.getElementById('updateSeriesGroup').style.display = 'none';
     document.getElementById('updateSeriesCheck').checked = false;
     document.getElementById('updateSeriesExtra').style.display = 'none';
@@ -503,13 +510,14 @@
 
     if (isRecurring && !id) {
       if (!repeatUntil) {
-        showAlert('modalAlert', 'יש לבחור תאריך סיום לחזרה השבועית', 'error'); return;
+        showAlert('modalAlert', 'יש לבחור תאריך סיום לחזרה', 'error'); return;
       }
+      const intervalWeeks = parseInt(document.getElementById('fInterval').value, 10) || 1;
       try {
         const res = await fetch('/api/sessions/recurring', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...body, repeat_until: repeatUntil, force: forceOverride }),
+          body: JSON.stringify({ ...body, repeat_until: repeatUntil, interval_weeks: intervalWeeks, force: forceOverride }),
         });
         const data = await res.json();
         if (!res.ok) { showAlert('modalAlert', data.error || 'שגיאה', 'error'); return; }

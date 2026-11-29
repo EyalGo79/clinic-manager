@@ -194,8 +194,8 @@ async function deleteGoogleEvent(googleEventId) {
   }
 }
 
-// יצירת אירוע חוזר שבועי בגוגל — מחזיר את ה-google_event_id של האירוע הראשי
-async function createRecurringGoogleEvent({ therapist_name, start_time, end_time, repeat_until }) {
+// יצירת אירוע חוזר (שבועי/דו-שבועי) בגוגל — מחזיר את ה-google_event_id של האירוע הראשי
+async function createRecurringGoogleEvent({ therapist_name, start_time, end_time, repeat_until, interval_weeks = 1 }) {
   try {
     const oauth2Client = await getStoredOAuthClient();
     if (!oauth2Client) return null;
@@ -208,11 +208,14 @@ async function createRecurringGoogleEvent({ therapist_name, start_time, end_time
     untilDate.setHours(23, 59, 59, 0);
     const until = untilDate.toISOString().replace(/[-:]/g, '').replace('.000', '');
 
+    // INTERVAL נפלט רק כשהתדירות אינה שבועית (ברירת מחדל 1 = כל שבוע)
+    const intervalPart = interval_weeks > 1 ? `INTERVAL=${interval_weeks};` : '';
+
     const eventBody = {
       summary: therapist_name || 'פגישה',
       start: { dateTime: new Date(start_time).toISOString(), timeZone: 'Asia/Jerusalem' },
       end:   { dateTime: new Date(end_time).toISOString(),   timeZone: 'Asia/Jerusalem' },
-      recurrence: [`RRULE:FREQ=WEEKLY;UNTIL=${until}`],
+      recurrence: [`RRULE:FREQ=WEEKLY;${intervalPart}UNTIL=${until}`],
     };
 
     const created = await cal.events.insert({ calendarId, resource: eventBody });
@@ -248,7 +251,7 @@ async function cancelGoogleOccurrence(googleEventId, start_time) {
 }
 
 // עדכון סדרה חוזרת מתאריך מסוים: מסיים את הישנה ויוצר חדשה עם השעות החדשות
-async function updateRecurringGoogleSeries({ oldGoogleEventId, newStartTime, newEndTime, repeatUntil, therapistName }) {
+async function updateRecurringGoogleSeries({ oldGoogleEventId, newStartTime, newEndTime, repeatUntil, therapistName, intervalWeeks = 1 }) {
   try {
     const oauth2Client = await getStoredOAuthClient();
     if (!oauth2Client) return null;
@@ -273,7 +276,7 @@ async function updateRecurringGoogleSeries({ oldGoogleEventId, newStartTime, new
     }
 
     // צור סדרה חדשה
-    return await createRecurringGoogleEvent({ therapist_name: therapistName, start_time: newStartTime, end_time: newEndTime, repeat_until: repeatUntil });
+    return await createRecurringGoogleEvent({ therapist_name: therapistName, start_time: newStartTime, end_time: newEndTime, repeat_until: repeatUntil, interval_weeks: intervalWeeks });
   } catch (e) {
     console.error('google calendar update recurring series error:', e.message);
     return null;

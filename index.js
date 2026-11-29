@@ -45,6 +45,10 @@ pool.query('ALTER TABLE therapists ADD COLUMN IF NOT EXISTS is_admin BOOLEAN DEF
 pool.query('ALTER TABLE therapist_slots ADD COLUMN IF NOT EXISTS end_date DATE')
   .catch(e => console.error('migration error (therapist_slots.end_date):', e.message));
 
+// migration: sessions.interval_weeks (תדירות סדרה — 1=שבועי, 2=דו-שבועי)
+pool.query('ALTER TABLE sessions ADD COLUMN IF NOT EXISTS interval_weeks INTEGER NOT NULL DEFAULT 1')
+  .catch(e => console.error('migration error (sessions.interval_weeks):', e.message));
+
 // migration: slot_contracts table (חוזים תקופתיים) + index
 pool.query(`CREATE TABLE IF NOT EXISTS slot_contracts (
   id SERIAL PRIMARY KEY,
