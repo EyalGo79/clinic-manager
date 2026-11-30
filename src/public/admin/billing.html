@@ -226,6 +226,7 @@
             <select class="form-control" id="adjType" style="font-size:13px;" onchange="onAdjTypeChange()">
               <option value="credit_hours">זיכוי שעות</option>
               <option value="discount_amount">הנחה בסכום (₪)</option>
+              <option value="manual_charge">חיוב ידני (₪)</option>
             </select>
           </div>
           <div class="form-group" style="margin:0;">
@@ -361,8 +362,12 @@
           ? `<span style="color:#718096;font-size:13px;">&#8212;</span>`
           : `<span class="rate-chip">${t.totalHours}ש &times; &#8362;${t.ratePerHour}</span>`;
         const adjTotal = ((t.creditValue != null ? t.creditValue : (t.creditHours||0)*(t.extraRatePerHour||t.ratePerHour)) + (t.discountAmount||0));
-        const adjCell = adjTotal > 0
-          ? `<span style="color:#276749;font-size:13px;">&#8722;&#8362;${adjTotal.toLocaleString('he-IL',{maximumFractionDigits:0})}</span>`
+        const chargeTotal = t.chargeAmount || 0;
+        const adjParts = [];
+        if (adjTotal > 0) adjParts.push(`<span style="color:#276749;font-size:13px;">&#8722;&#8362;${adjTotal.toLocaleString('he-IL',{maximumFractionDigits:0})}</span>`);
+        if (chargeTotal > 0) adjParts.push(`<span style="color:#c53030;font-size:13px;">+&#8362;${chargeTotal.toLocaleString('he-IL',{maximumFractionDigits:0})}</span>`);
+        const adjCell = adjParts.length
+          ? adjParts.join('<br>')
           : `<span style="color:#718096;font-size:13px;">&#8212;</span>`;
         const safeNote = escapeHtml(t.note || '');
         return `<tr>
@@ -496,6 +501,7 @@
     const creditValue = creditRows.reduce((s, a) =>
       s + parseFloat(a.value) * (a.rate != null ? parseFloat(a.rate) : data.ratePerHour), 0);
     const discountAmount = adjs.filter(a => a.type === 'discount_amount').reduce((s, a) => s + parseFloat(a.value), 0);
+    const chargeAmount = adjs.filter(a => a.type === 'manual_charge').reduce((s, a) => s + parseFloat(a.value), 0);
 
     let html = '';
     if (data.hasSlot) {
@@ -516,8 +522,11 @@
     if (discountAmount > 0) {
       html += `<div class="row discount"><span>הנחה</span><span>−₪${discountAmount.toLocaleString('he-IL',{maximumFractionDigits:0})}</span></div>`;
     }
+    if (chargeAmount > 0) {
+      html += `<div class="row charge"><span>חיוב ידני</span><span>+₪${chargeAmount.toLocaleString('he-IL',{maximumFractionDigits:0})}</span></div>`;
+    }
 
-    const finalAmount = Math.max(0, data.totalAmount - creditValue - discountAmount);
+    const finalAmount = Math.max(0, data.totalAmount - creditValue - discountAmount) + chargeAmount;
     html += `<div class="row total"><span>סה"כ לתשלום</span><span>₪${finalAmount.toLocaleString('he-IL',{maximumFractionDigits:0})}</span></div>`;
 
     box.innerHTML = html;
@@ -535,6 +544,8 @@
       if (a.type === 'credit_hours') {
         const mins = Math.round(parseFloat(a.value) * 60);
         label = `⏱ זיכוי ${mins} ד'` + (a.rate != null ? ` &times; ₪${parseFloat(a.rate)}` : '');
+      } else if (a.type === 'manual_charge') {
+        label = '➕ חיוב ₪' + a.value;
       } else {
         label = '🏷 הנחה ₪' + a.value;
       }
@@ -613,7 +624,7 @@
     const type = document.getElementById('adjType').value;
     const isCredit = type === 'credit_hours';
     document.getElementById('adjValueLabel').textContent =
-      isCredit ? 'דקות לזיכוי' : 'סכום הנחה (₪)';
+      isCredit ? 'דקות לזיכוי' : (type === 'manual_charge' ? 'סכום חיוב (₪)' : 'סכום הנחה (₪)');
     const valInput = document.getElementById('adjValue');
     valInput.step = isCredit ? '1' : '0.5';
     document.getElementById('adjRateGroup').style.display = isCredit ? 'block' : 'none';

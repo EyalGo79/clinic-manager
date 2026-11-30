@@ -49,6 +49,11 @@ pool.query('ALTER TABLE therapist_slots ADD COLUMN IF NOT EXISTS end_date DATE')
 pool.query('ALTER TABLE sessions ADD COLUMN IF NOT EXISTS interval_weeks INTEGER NOT NULL DEFAULT 1')
   .catch(e => console.error('migration error (sessions.interval_weeks):', e.message));
 
+// migration: billing_adjustments.type — הוספת 'manual_charge' (חיוב ידני) ל-CHECK
+pool.query('ALTER TABLE billing_adjustments DROP CONSTRAINT IF EXISTS billing_adjustments_type_check')
+  .then(() => pool.query("ALTER TABLE billing_adjustments ADD CONSTRAINT billing_adjustments_type_check CHECK (type IN ('credit_hours', 'discount_amount', 'monthly_discount', 'manual_charge'))"))
+  .catch(e => console.error('migration error (billing_adjustments.type check):', e.message));
+
 // migration: slot_contracts table (חוזים תקופתיים) + index
 pool.query(`CREATE TABLE IF NOT EXISTS slot_contracts (
   id SERIAL PRIMARY KEY,

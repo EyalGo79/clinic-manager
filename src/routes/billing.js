@@ -420,10 +420,12 @@ router.get('/summary/:year/:month', isAdmin, async (req, res) => {
         const adjs = adjRes.rows;
         const creditHours = adjs.filter(a => a.type === 'credit_hours').reduce((s, a) => s + parseFloat(a.value), 0);
         const discountAmount = adjs.filter(a => ['discount_amount', 'monthly_discount'].includes(a.type)).reduce((s, a) => s + parseFloat(a.value), 0);
+        const chargeAmount = adjs.filter(a => a.type === 'manual_charge').reduce((s, a) => s + parseFloat(a.value), 0);
         const credit = creditValue(adjs, billing.extraRatePerHour || billing.ratePerHour);
-        const totalAmount = round2(Math.max(0, billing.totalAmount - credit - discountAmount));
+        // זיכוי והנחה מחוסרים (עם רצפת 0); חיוב ידני מתווסף אחרי הרצפה — נספר תמיד
+        const totalAmount = round2(Math.max(0, billing.totalAmount - credit - discountAmount) + chargeAmount);
 
-        return { id: t.id, name: t.name, email: t.email, ...billing, totalAmount, creditHours, creditValue: round2(credit), discountAmount };
+        return { id: t.id, name: t.name, email: t.email, ...billing, totalAmount, creditHours, creditValue: round2(credit), discountAmount, chargeAmount };
       })
     );
 
@@ -435,8 +437,8 @@ router.get('/summary/:year/:month', isAdmin, async (req, res) => {
     const notesMap = Object.fromEntries(notesRes.rows.map(r => [r.therapist_id, r.note]));
     const summaryWithNotes = summary.map(t => ({ ...t, note: notesMap[t.id] || '' }));
 
-    // מסנן מטפלים ללא חיובים (totalHours = 0 ו-totalAmount = 0 ואין ססיה)
-    const active = summaryWithNotes.filter(t => t.totalHours > 0 || t.hasSlot);
+    // מסנן מטפלים ללא חיובים (totalHours = 0 ו-totalAmount = 0 ואין ססיה) — אך משאיר מי שיש לו חיוב ידני
+    const active = summaryWithNotes.filter(t => t.totalHours > 0 || t.hasSlot || t.chargeAmount > 0);
 
     res.json({ year: parseInt(year), month: parseInt(month), therapists: active });
   } catch (err) {
@@ -556,7 +558,7 @@ router.post('/:therapistId/:year/:month/adjustments', isAdmin, async (req, res) 
   if (!type || !Number.isFinite(valueNum) || valueNum <= 0) {
     return res.status(400).json({ error: 'סוג וערך חיובי הם שדות חובה' });
   }
-  if (!['credit_hours', 'discount_amount'].includes(type)) {
+  if (!['credit_hours', 'discount_amount', 'manual_charge'].includes(type)) {
     return res.status(400).json({ error: 'סוג לא תקין' });
   }
   let rateVal = null;

@@ -76,7 +76,7 @@ CREATE TABLE IF NOT EXISTS billing_adjustments (
   therapist_id INTEGER REFERENCES therapists(id) ON DELETE CASCADE,
   year INTEGER NOT NULL,
   month INTEGER NOT NULL,
-  type VARCHAR(20) NOT NULL CHECK (type IN ('credit_hours', 'discount_amount', 'monthly_discount')),
+  type VARCHAR(20) NOT NULL CHECK (type IN ('credit_hours', 'discount_amount', 'monthly_discount', 'manual_charge')),
   value DECIMAL(8,2) NOT NULL CHECK (value > 0),
   note TEXT,
   created_at TIMESTAMP DEFAULT NOW()
