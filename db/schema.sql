@@ -29,6 +29,9 @@ CREATE TABLE IF NOT EXISTS sessions (
   status VARCHAR(20) NOT NULL DEFAULT 'confirmed'
     CHECK (status IN ('confirmed', 'cancelled', 'cancelled_charged')),
   -- cancelled_charged = ביטול מחויב (פחות מ-24 שעות)
+  -- auto_cancelled = בוטל אוטומטית ע"י המערכת (קיצור/ביטול חוזה או ססיה), להבדיל
+  -- מביטול ידני. מילוי לוח מחדש מחדש פגישות auto_cancelled אבל מכבד ביטול ידני.
+  auto_cancelled BOOLEAN NOT NULL DEFAULT false,
   cancelled_at TIMESTAMP,
   cancellation_waived BOOLEAN DEFAULT false, -- המנהל פטר מחיוב
   notes TEXT,

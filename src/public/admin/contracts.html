@@ -543,7 +543,7 @@
       if (!res.ok) { showAlert('modalAlert', data.error || 'שגיאה', 'error'); return; }
       loadSlots(currentTherapistId);
       const msg = data.created > 0
-        ? `הלוח מולא — נוצרו ${data.created} פגישות${data.skipped > 0 ? ` (${data.skipped} דולגו)` : ''}.`
+        ? `הלוח מולא — נוצרו ${data.created} פגישות${data.skipped > 0 ? ` (${data.skipped} דולגו)` : ''}. הסנכרון ליומן גוגל ממשיך ברקע.`
         : 'לא נוצרו פגישות חדשות (הלוח כבר מלא עד תאריך היעד).';
       showAlert('modalAlert', msg, 'success');
     } catch { showAlert('modalAlert', 'שגיאת רשת', 'error'); }

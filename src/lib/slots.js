@@ -152,6 +152,7 @@ async function materializeSlotSessions({ therapistId, slotId = null, untilDate =
   let created = 0;
   let skipped = 0;
   const perSlot = [];
+  const toSync = []; // פגישות שנוצרו/חודשו — יסונכרנו לגוגל ברקע אחרי התגובה
 
   for (const slot of slots) {
     // תאריך יעד: מהפרמטר אם סופק, אחרת לפי כלל ההחלטות; וממזערים מול slot.end_date.
@@ -183,26 +184,39 @@ async function materializeSlotSessions({ therapistId, slotId = null, untilDate =
           continue;
         }
       }
-      // מגן idempotency + כיבוד ביטולים: לא ליצור אם כבר קיימת פגישה (בכל סטטוס) באותו זמן.
-      const ins = await pool.query(
-        `INSERT INTO sessions (therapist_id, start_time, end_time, series_id, interval_weeks)
-         SELECT $1, $2, $3, NULL, 1
-         WHERE NOT EXISTS (
-           SELECT 1 FROM sessions
-           WHERE therapist_id = $1 AND start_time = $2
-             AND status IN ('confirmed','cancelled','cancelled_charged')
-         )
+      // רשומת ביטול אוטומטי קיימת באותו זמן? החזר אותה ל-confirmed (ושמר על הרשומה),
+      // כדי להימנע מכפילות ומהתנגשות UNIQUE של google_event_id.
+      const revived = await pool.query(
+        `UPDATE sessions
+         SET status = 'confirmed', end_time = $3, auto_cancelled = false,
+             cancelled_at = NULL, google_event_id = NULL
+         WHERE therapist_id = $1 AND start_time = $2
+           AND status = 'cancelled' AND auto_cancelled = true
          RETURNING *`,
         [therapistId, o.start, o.end]
       );
-      if (ins.rowCount > 0) {
+      let row = revived.rows[0];
+
+      if (!row) {
+        // אין רשומה לשחזר — צור חדשה, אלא אם כבר קיימת פגישה "חיה" או ביטול ידני.
+        const ins = await pool.query(
+          `INSERT INTO sessions (therapist_id, start_time, end_time, series_id, interval_weeks)
+           SELECT $1, $2, $3, NULL, 1
+           WHERE NOT EXISTS (
+             SELECT 1 FROM sessions
+             WHERE therapist_id = $1 AND start_time = $2
+               AND (status IN ('confirmed','cancelled_charged')
+                    OR (status = 'cancelled' AND auto_cancelled = false))
+           )
+           RETURNING *`,
+          [therapistId, o.start, o.end]
+        );
+        row = ins.rows[0];
+      }
+
+      if (row) {
         slotCreated++;
-        // כתיבה לגוגל — best-effort, ברצף (למניעת 429 בייצור מרובה).
-        try {
-          await upsertGoogleEvent({ ...ins.rows[0], therapist_name: therapistName });
-        } catch (e) {
-          console.error('materializeSlotSessions google error:', e.message);
-        }
+        toSync.push(row); // סנכרון לגוגל ברקע בסוף (לא חוסם את תגובת ה-HTTP)
       } else {
         slotSkipped++;
       }
@@ -212,23 +226,48 @@ async function materializeSlotSessions({ therapistId, slotId = null, untilDate =
     perSlot.push({ slotId: slot.id, created: slotCreated, skipped: slotSkipped, until: until.toISOString().slice(0, 10) });
   }
 
+  // סנכרון לגוגל ברקע — לא חוסם את תגובת ה-HTTP (שתחזור מיד אחרי כתיבת ה-DB).
+  // ברצף + השהיה קצרה בין קריאות כדי להימנע מ-429 בייצור מרובה.
+  if (toSync.length > 0) {
+    (async () => {
+      for (const row of toSync) {
+        try {
+          await upsertGoogleEvent({ ...row, therapist_name: therapistName });
+        } catch (e) {
+          console.error('materializeSlotSessions google sync error:', e.message);
+        }
+        await new Promise(r => setTimeout(r, 120));
+      }
+      console.log(`materializeSlotSessions: synced ${toSync.length} sessions to Google for therapist ${therapistId}`);
+    })();
+  }
+
   return { created, skipped, perSlot };
 }
 
-// מבטל (status='cancelled') פגישות confirmed עתידיות של מטפל שמעבר ל-afterDate,
-// ומוחק אותן מגוגל. משמש בקיצור/מחיקת חוזה. מחזיר מספר הפגישות שבוטלו.
+// מבטל (status='cancelled', auto_cancelled=true) פגישות confirmed עתידיות של מטפל
+// שמעבר ל-afterDate, ומוחק אותן מגוגל. משמש בקיצור/ביטול חוזה או ססיה.
+// מנקה את google_event_id כדי שלא תהיה התנגשות UNIQUE אם הפגישה תחודש בעתיד.
+// מחזיר מספר הפגישות שבוטלו.
 async function cancelSessionsAfter(therapistId, afterDate) {
   const { deleteGoogleEvent } = require('../routes/calendar');
-  const cancelled = await pool.query(
-    `UPDATE sessions
-     SET status = 'cancelled', cancelled_at = NOW()
-     WHERE therapist_id = $1 AND status = 'confirmed' AND start_time > $2
-     RETURNING id, google_event_id`,
+  // שלב 1: מחק מגוגל ברקע (לפני איפוס google_event_id).
+  const toCancel = await pool.query(
+    `SELECT id, google_event_id FROM sessions
+     WHERE therapist_id = $1 AND status = 'confirmed' AND start_time > $2`,
     [therapistId, afterDate]
   );
-  for (const s of cancelled.rows) {
+  for (const s of toCancel.rows) {
     if (s.google_event_id) deleteGoogleEvent(s.google_event_id);
   }
+  // שלב 2: בטל במסד ואפס google_event_id (למניעת התנגשות UNIQUE בחידוש עתידי).
+  const cancelled = await pool.query(
+    `UPDATE sessions
+     SET status = 'cancelled', cancelled_at = NOW(), auto_cancelled = true,
+         google_event_id = NULL
+     WHERE therapist_id = $1 AND status = 'confirmed' AND start_time > $2`,
+    [therapistId, afterDate]
+  );
   return cancelled.rowCount;
 }
 

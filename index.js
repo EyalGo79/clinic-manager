@@ -50,6 +50,10 @@ pool.query('ALTER TABLE therapist_slots ADD COLUMN IF NOT EXISTS end_date DATE')
 pool.query('ALTER TABLE sessions ADD COLUMN IF NOT EXISTS interval_weeks INTEGER NOT NULL DEFAULT 1')
   .catch(e => console.error('migration error (sessions.interval_weeks):', e.message));
 
+// migration: sessions.auto_cancelled (ביטול אוטומטי ע"י המערכת, להבדיל מביטול ידני)
+pool.query('ALTER TABLE sessions ADD COLUMN IF NOT EXISTS auto_cancelled BOOLEAN NOT NULL DEFAULT false')
+  .catch(e => console.error('migration error (sessions.auto_cancelled):', e.message));
+
 // migration: billing_adjustments.type — הוספת 'manual_charge' (חיוב ידני) ל-CHECK
 pool.query('ALTER TABLE billing_adjustments DROP CONSTRAINT IF EXISTS billing_adjustments_type_check')
   .then(() => pool.query("ALTER TABLE billing_adjustments ADD CONSTRAINT billing_adjustments_type_check CHECK (type IN ('credit_hours', 'discount_amount', 'monthly_discount', 'manual_charge'))"))
