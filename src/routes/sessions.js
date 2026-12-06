@@ -3,141 +3,16 @@ const router = express.Router();
 const pool = require('../config/db');
 const { isAdmin, isAdminOrTherapist } = require('../middleware/auth');
 const { upsertGoogleEvent, deleteGoogleEvent, createRecurringGoogleEvent, cancelGoogleOccurrence, updateRecurringGoogleSeries } = require('./calendar');
+const {
+  addWeeksIsrael,
+  getConflict,
+  formatConflictError,
+  parseRepeatUntil,
+  extendSeriesToDate,
+  SeriesConflictError,
+} = require('../lib/recurring');
 
-const BUFFER_MINUTES = 15; // רבע שעה מינימום בין פגישות של מטפלים שונים
-const SAME_THERAPIST_MIN_GAP_MINUTES = 90; // בין שני טיפולים של אותו מטפל באותו יום: 0 (צמוד) או ≥ 90 דק'
 const LATE_CANCEL_HOURS = 24;
-
-// הפרש (בדקות) בין UTC לשעון ישראל ב-instant נתון. חיובי = ישראל לפני UTC.
-// משתמשים בו כדי לקדם שבוע תוך שמירה על אותה שעת-קיר בישראל (מעבר שעון קיץ/חורף).
-function israelOffsetMinutes(date) {
-  // en-US עם timeZone מחזיר את הזמן המקומי בישראל; ההפרש מול ה-UTC של אותו instant הוא ה-offset.
-  const utc = new Date(date.toLocaleString('en-US', { timeZone: 'UTC' }));
-  const il  = new Date(date.toLocaleString('en-US', { timeZone: 'Asia/Jerusalem' }));
-  return Math.round((il - utc) / 60000);
-}
-
-// מקדם instant ב-N שבועות תוך שמירה על אותה שעת-קיר בישראל.
-// הוספת weeks*7*24 שעות שומרת על instant קבוע ב-UTC, אבל אם חל מעבר שעון בין שתי הנקודות
-// שעת-הקיר בישראל תזוז בשעה — לכן מתקנים לפי הפרש ה-offset.
-function addWeeksIsrael(date, weeks = 1) {
-  const before = israelOffsetMinutes(date);
-  const naive  = new Date(date.getTime() + weeks * 7 * 24 * 60 * 60 * 1000);
-  const after  = israelOffsetMinutes(naive);
-  // אם ישראל עברה מ-UTC+2 ל-UTC+3 (after>before), שעת-הקיר קפצה קדימה → נחזיר אחורה.
-  return new Date(naive.getTime() - (after - before) * 60000);
-}
-// שבוע בודד — שמירה על קריאות קיימות.
-function addWeekIsrael(date) {
-  return addWeeksIsrael(date, 1);
-}
-
-// בדיקת חפיפה + בופר — מחזיר { type, conflict } או null.
-// type: 'overlap_same' | 'overlap_other' | 'same_day_gap'
-//
-// הערה על אזור זמן: עמודות sessions.start_time / end_time הן TIMESTAMP without time zone
-// אבל הקוד מאחסן בהן ערכי UTC (ה-driver של node-postgres כותב Date כ-UTC). כדי להימנע
-// מהמרות tz מבלבלות ב-SQL, אנחנו מושכים שורות מועמדות ומבצעים את חישובי ה-gap ב-JS,
-// שם Date תמיד מייצג instant חד-משמעי (ms מאז epoch).
-async function getConflict(therapistId, startTime, endTime, excludeId = null) {
-  const newStart = new Date(startTime);
-  const newEnd   = new Date(endTime);
-  const bufferMs = BUFFER_MINUTES * 60 * 1000;
-  const minGapMs = SAME_THERAPIST_MIN_GAP_MINUTES * 60 * 1000;
-  const bufferedStart = new Date(newStart.getTime() - bufferMs);
-  const bufferedEnd   = new Date(newEnd.getTime()   + bufferMs);
-
-  // 1) חפיפה ממש עם פגישה של אותו מטפל
-  const sameTherapist = await pool.query(`
-    SELECT id, start_time, end_time FROM sessions
-    WHERE therapist_id = $1 AND status = 'confirmed' AND id != $2
-      AND start_time < $3 AND end_time > $4
-    LIMIT 1
-  `, [therapistId, excludeId || 0, endTime, startTime]);
-  if (sameTherapist.rows.length > 0) {
-    return { type: 'overlap_same', conflict: sameTherapist.rows[0] };
-  }
-
-  // 2) חפיפה או מרווח קטן מדי עם פגישה של מטפל אחר
-  // מרווח = הפרש בין סוף הקיימת לתחילת החדשה (או להפך). חפיפה = מרווח שלילי.
-  const otherTherapist = await pool.query(`
-    SELECT s.id, s.start_time, s.end_time, t.name AS therapist_name
-    FROM sessions s
-    LEFT JOIN therapists t ON s.therapist_id = t.id
-    WHERE s.therapist_id != $1 AND s.status = 'confirmed' AND s.id != $2
-      AND s.start_time < $3 AND s.end_time > $4
-    LIMIT 1
-  `, [therapistId, excludeId || 0, bufferedEnd, bufferedStart]);
-  if (otherTherapist.rows.length > 0) {
-    const other = otherTherapist.rows[0];
-    const otherStart = new Date(other.start_time);
-    const otherEnd   = new Date(other.end_time);
-    // בדוק שיש חפיפה ממש או מרווח קטן מ-buffer
-    const gap = otherEnd <= newStart ? newStart - otherEnd : otherStart - newEnd;
-    if (gap < bufferMs) {
-      return { type: 'overlap_other', conflict: other };
-    }
-  }
-
-  // 3) פגישה אחרת של אותו מטפל באותו יום קלנדרי (Asia/Jerusalem) —
-  //    הפער מותר רק אם הוא 0 (צמוד) או ≥ SAME_THERAPIST_MIN_GAP_MINUTES.
-  //    מושכים את כל הפגישות של המטפל בטווח של ±יומיים מהזמן הנדרש (טווח שמרני שמכסה
-  //    את כל ה-tz offsets האפשריים) ומסננים ב-JS.
-  const windowMs = 36 * 60 * 60 * 1000; // 36h משני הצדדים — מספיק כדי לכסות כל יום קלנדרי
-  const windowStart = new Date(newStart.getTime() - windowMs);
-  const windowEnd   = new Date(newEnd.getTime()   + windowMs);
-  const candidates = await pool.query(`
-    SELECT id, start_time, end_time FROM sessions
-    WHERE therapist_id = $1 AND status = 'confirmed' AND id != $2
-      AND start_time >= $3 AND start_time <= $4
-  `, [therapistId, excludeId || 0, windowStart, windowEnd]);
-
-  // יום קלנדרי בשעון ישראל בפורמט YYYY-MM-DD
-  const ilDay = (d) => new Date(d).toLocaleDateString('en-CA', { timeZone: 'Asia/Jerusalem' });
-  const newDay = ilDay(newStart);
-
-  for (const row of candidates.rows) {
-    if (ilDay(row.start_time) !== newDay) continue;
-    const exStart = new Date(row.start_time);
-    const exEnd   = new Date(row.end_time);
-    // gap לפי הסדר היחסי. חפיפה כבר נשללה למעלה, אז כאן אחד משני הצדדים תופס.
-    let gapMs = null;
-    if (exEnd <= newStart) gapMs = newStart - exEnd;       // הקיימת לפני החדשה
-    else if (exStart >= newEnd) gapMs = exStart - newEnd;  // הקיימת אחרי החדשה
-    if (gapMs !== null && gapMs > 0 && gapMs < minGapMs) {
-      return { type: 'same_day_gap', conflict: row };
-    }
-  }
-
-  return null;
-}
-
-// בונה הודעת שגיאה קריאה למשתמש מתוך תוצאת getConflict.
-function formatConflictError(result) {
-  const { type, conflict } = result;
-  const fmtTime = (d) => new Date(d).toLocaleTimeString('he-IL', {
-    timeZone: 'Asia/Jerusalem', hour: '2-digit', minute: '2-digit',
-  });
-  const fmtDate = (d) => new Date(d).toLocaleDateString('he-IL', {
-    timeZone: 'Asia/Jerusalem', weekday: 'long', day: 'numeric', month: 'long',
-  });
-  const start = fmtTime(conflict.start_time);
-  const end   = fmtTime(conflict.end_time);
-  const date  = fmtDate(conflict.start_time);
-
-  if (type === 'overlap_same') {
-    return `קיימת לך כבר פגישה ב-${date} בין ${start} ל-${end}.`;
-  }
-  if (type === 'overlap_other') {
-    const who = conflict.therapist_name ? ` של ${conflict.therapist_name}` : '';
-    return `קיימת פגישה${who} ב-${date} בין ${start} ל-${end} — נדרש מרווח של ${BUFFER_MINUTES} דקות לפחות.`;
-  }
-  if (type === 'same_day_gap') {
-    return `יש לך באותו יום פגישה בין ${start} ל-${end}. ` +
-           `פגישה נוספת חייבת להיות צמודה אליה, או בהפרש של לפחות ${SAME_THERAPIST_MIN_GAP_MINUTES / 60} שעות.`;
-  }
-  return 'קיימת פגישה מתנגשת.';
-}
 
 // GET /api/sessions — מנהל: הכל עם פרטים. מטפל: הכל, אבל פגישות של אחרים ללא פרטים
 router.get('/', isAdminOrTherapist, async (req, res) => {
@@ -302,50 +177,76 @@ router.put('/:id', isAdminOrTherapist, async (req, res) => {
         );
       }
 
-      // אם צוין תאריך סיום חדש — מחק פגישות מעבר לתאריך
-      if (repeat_until) {
-        const untilDate = new Date(
-          repeat_until.length === 10 ? `${repeat_until}T23:59:59+03:00` : repeat_until
-        );
-        await pool.query(
-          `DELETE FROM sessions WHERE series_id = $1 AND start_time > $2 AND status = 'confirmed'`,
-          [session.series_id, untilDate]
-        );
-      }
-
-      // עדכן גוגל — סיים את הסדרה הישנה וצור חדשה מהתאריך החדש
-      const seriesRes = await pool.query(
-        `SELECT google_event_id FROM sessions WHERE series_id = $1 AND google_event_id IS NOT NULL LIMIT 1`,
-        [session.series_id]
-      );
-      const seriesGoogleId = seriesRes.rows[0]?.google_event_id;
-      // שמר על תדירות הסדרה (שבועי/דו-שבועי) ביצירה המחודשת בגוגל
-      const intervalRes = await pool.query(
-        `SELECT interval_weeks FROM sessions WHERE series_id = $1 ORDER BY start_time LIMIT 1`,
-        [session.series_id]
-      );
-      const seriesInterval = intervalRes.rows[0]?.interval_weeks || 1;
-      const therapistRes2 = await pool.query('SELECT name FROM therapists WHERE id = $1', [session.therapist_id]);
-      // מצא את התאריך האחרון בסדרה
-      const lastRes = await pool.query(
+      // התאריך האחרון בסדרה אחרי ההזזה (למיקום ההארכה/הקיצור)
+      const lastAfterShiftRes = await pool.query(
         `SELECT start_time FROM sessions WHERE series_id = $1 AND status = 'confirmed' ORDER BY start_time DESC LIMIT 1`,
         [session.series_id]
       );
-      const lastOcc = lastRes.rows[0];
-      const newGoogleId = await updateRecurringGoogleSeries({
-        oldGoogleEventId: seriesGoogleId,
-        newStartTime: futureRes.rows[0] ? futureRes.rows[0].start_time : newStart,
-        newEndTime: new Date(new Date(futureRes.rows[0]?.start_time || newStart).getTime() + durationMs).toISOString(),
-        repeatUntil: lastOcc ? new Date(lastOcc.start_time).toISOString().slice(0, 10) : null,
-        therapistName: therapistRes2.rows[0]?.name,
-        intervalWeeks: seriesInterval,
-      });
-      // עדכן google_event_id על הפגישה הראשונה בסדרה העתידית
-      if (newGoogleId && futureRes.rows[0]) {
-        await pool.query('UPDATE sessions SET google_event_id = $1 WHERE id = $2', [newGoogleId, futureRes.rows[0].id]);
+      const lastStartAfterShift = lastAfterShiftRes.rows[0] ? new Date(lastAfterShiftRes.rows[0].start_time) : null;
+
+      let created = 0;
+      if (repeat_until) {
+        const untilDate = parseRepeatUntil(repeat_until);
+        if (lastStartAfterShift && untilDate < lastStartAfterShift) {
+          // קיצור — מחק פגישות מעבר לתאריך
+          await pool.query(
+            `DELETE FROM sessions WHERE series_id = $1 AND start_time > $2 AND status = 'confirmed'`,
+            [session.series_id, untilDate]
+          );
+        } else if (lastStartAfterShift && untilDate > lastStartAfterShift) {
+          // הארכה — צור את המופעים החסרים עד התאריך החדש.
+          // extendSeriesToDate גם מעדכן את אירוע גוגל עם UNTIL החדש.
+          try {
+            const result = await extendSeriesToDate({
+              seriesId: session.series_id,
+              therapistId: session.therapist_id,
+              untilDate,
+              mode: 'abort',
+              force: adminForce,
+            });
+            created = result.created;
+          } catch (e) {
+            if (e.isSeriesConflict) return res.status(409).json({ error: e.message });
+            throw e;
+          }
+        }
       }
 
-      return res.json({ updated: futureRes.rows.length });
+      // עדכן את אירוע גוגל לסדרה (למקרה של הזזת שעות או קיצור — ההארכה כבר טיפלה בגוגל בעצמה)
+      if (created === 0) {
+        const seriesRes = await pool.query(
+          `SELECT google_event_id FROM sessions WHERE series_id = $1 AND google_event_id IS NOT NULL LIMIT 1`,
+          [session.series_id]
+        );
+        const seriesGoogleId = seriesRes.rows[0]?.google_event_id;
+        // שמר על תדירות הסדרה (שבועי/דו-שבועי) ביצירה המחודשת בגוגל
+        const intervalRes = await pool.query(
+          `SELECT interval_weeks FROM sessions WHERE series_id = $1 ORDER BY start_time LIMIT 1`,
+          [session.series_id]
+        );
+        const seriesInterval = intervalRes.rows[0]?.interval_weeks || 1;
+        const therapistRes2 = await pool.query('SELECT name FROM therapists WHERE id = $1', [session.therapist_id]);
+        // תאריך הסיום החדש של הסדרה אחרי ההזזה/הקיצור
+        const lastRes = await pool.query(
+          `SELECT start_time FROM sessions WHERE series_id = $1 AND status = 'confirmed' ORDER BY start_time DESC LIMIT 1`,
+          [session.series_id]
+        );
+        const lastOcc = lastRes.rows[0];
+        const newGoogleId = await updateRecurringGoogleSeries({
+          oldGoogleEventId: seriesGoogleId,
+          newStartTime: futureRes.rows[0] ? futureRes.rows[0].start_time : newStart,
+          newEndTime: new Date(new Date(futureRes.rows[0]?.start_time || newStart).getTime() + durationMs).toISOString(),
+          repeatUntil: lastOcc ? new Date(lastOcc.start_time).toISOString().slice(0, 10) : null,
+          therapistName: therapistRes2.rows[0]?.name,
+          intervalWeeks: seriesInterval,
+        });
+        // עדכן google_event_id על הפגישה הראשונה בסדרה העתידית
+        if (newGoogleId && futureRes.rows[0]) {
+          await pool.query('UPDATE sessions SET google_event_id = $1 WHERE id = $2', [newGoogleId, futureRes.rows[0].id]);
+        }
+      }
+
+      return res.json({ updated: futureRes.rows.length, created });
     }
 
     if (!adminForce) {

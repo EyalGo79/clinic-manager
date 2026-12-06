@@ -3,6 +3,73 @@ const router = express.Router();
 const pool = require('../config/db');
 const { isAdmin } = require('../middleware/auth');
 const { round2, calcRateFromTiers, weeklyMinutesByTherapist } = require('../lib/billing');
+const { extendSeriesToDate } = require('../lib/recurring');
+
+// חידוש חוזים שפגו עם auto_renew=true — פונקציה משותפת לתזמון היומי (index.js)
+// ולנקודת הקצה הידנית POST /renew-due. לכל חוזה שמתחדש:
+//   1. יוצרת רשומת חוזה-המשך לתקופה הבאה (idempotent) ומכבה auto_renew על הישן.
+//   2. מאריכה את כל סדרות הפגישות הפעילות של המטפל עד תאריך הסיום החדש,
+//      כדי שהלוח לא יישאר ריק בתקופת החידוש.
+// מחזירה { renewed } — מספר החוזים שחודשו בפועל.
+async function renewDueContracts() {
+  const due = await pool.query(
+    `SELECT * FROM slot_contracts WHERE auto_renew = true AND end_date <= CURRENT_DATE`
+  );
+  let renewed = 0;
+  for (const c of due.rows) {
+    const newStart = await pool.query(
+      "SELECT ($1::date + interval '1 day')::date AS d", [c.end_date]
+    ).then(r => r.rows[0].d);
+    const newEnd = await pool.query(
+      "SELECT ($1::date + ($2 * interval '1 month'))::date AS d", [newStart, c.duration_months]
+    ).then(r => r.rows[0].d);
+
+    // idempotent: אל תיצור חוזה המשך אם כבר קיים אחד שמתחיל באותו תאריך
+    const ins = await pool.query(
+      `INSERT INTO slot_contracts (therapist_id, start_date, duration_months, end_date, slot_rate, auto_renew, notes)
+       SELECT $1, $2, $3, $4, $5, true, $6
+       WHERE NOT EXISTS (
+         SELECT 1 FROM slot_contracts
+         WHERE therapist_id = $1 AND start_date = $2 AND duration_months = $3
+       )`,
+      [c.therapist_id, newStart, c.duration_months, newEnd, c.slot_rate, c.notes]
+    );
+    await pool.query('UPDATE slot_contracts SET auto_renew = false WHERE id = $1', [c.id]);
+    if (ins.rowCount === 0) continue;
+    renewed++;
+
+    // הארך את סדרות הפגישות הפעילות של המטפל עד תאריך הסיום החדש של החוזה.
+    // untilDate = סוף היום של end_date בשעון ישראל.
+    const untilDate = new Date(`${new Date(newEnd).toISOString().slice(0, 10)}T23:59:59+03:00`);
+    const seriesRes = await pool.query(
+      `SELECT series_id FROM sessions
+       WHERE therapist_id = $1 AND series_id IS NOT NULL AND status = 'confirmed'
+       GROUP BY series_id`,
+      [c.therapist_id]
+    );
+    if (seriesRes.rows.length === 0) {
+      console.warn(`contract renewal: therapist ${c.therapist_id} has no active series — no sessions created for ${newStart}–${newEnd}`);
+      continue;
+    }
+    for (const row of seriesRes.rows) {
+      try {
+        const { created, skipped } = await extendSeriesToDate({
+          seriesId: row.series_id,
+          therapistId: c.therapist_id,
+          untilDate,
+          mode: 'skip',
+        });
+        if (created > 0 || skipped > 0) {
+          console.log(`contract renewal: series ${row.series_id.slice(0, 8)} (therapist ${c.therapist_id}) — created ${created}, skipped ${skipped}`);
+        }
+      } catch (e) {
+        console.error(`contract renewal: extend series ${row.series_id} failed:`, e.message);
+      }
+    }
+    console.log(`Contract renewed: therapist ${c.therapist_id}, new period ${newStart} - ${newEnd}`);
+  }
+  return { renewed };
+}
 
 async function fetchTiers() {
   const r = await pool.query('SELECT max_hours, rate FROM rate_tiers ORDER BY max_hours ASC NULLS LAST');
@@ -131,33 +198,7 @@ router.delete('/:id', isAdmin, async (req, res) => {
 // POST /api/contracts/renew-due — חידוש חוזים שפגו עם auto_renew=true
 router.post('/renew-due', isAdmin, async (req, res) => {
   try {
-    const due = await pool.query(`
-      SELECT * FROM slot_contracts
-      WHERE auto_renew = true AND end_date <= CURRENT_DATE
-    `);
-    let renewed = 0;
-    for (const c of due.rows) {
-      const newStart = await pool.query(
-        'SELECT ($1::date + interval \'1 day\')::date AS d', [c.end_date]
-      ).then(r => r.rows[0].d);
-      const newEnd = await pool.query(
-        'SELECT ($1::date + ($2 * interval \'1 month\'))::date AS d', [newStart, c.duration_months]
-      ).then(r => r.rows[0].d);
-
-      // idempotent: אל תיצור חוזה המשך אם כבר קיים אחד שמתחיל באותו תאריך
-      // (מונע כפילות אם התזמון האוטומטי כבר חידש את החוזה)
-      const ins = await pool.query(
-        `INSERT INTO slot_contracts (therapist_id, start_date, duration_months, end_date, slot_rate, auto_renew, notes)
-         SELECT $1, $2, $3, $4, $5, true, $6
-         WHERE NOT EXISTS (
-           SELECT 1 FROM slot_contracts
-           WHERE therapist_id = $1 AND start_date = $2 AND duration_months = $3
-         )`,
-        [c.therapist_id, newStart, c.duration_months, newEnd, c.slot_rate, c.notes]
-      );
-      await pool.query('UPDATE slot_contracts SET auto_renew = false WHERE id = $1', [c.id]);
-      if (ins.rowCount > 0) renewed++;
-    }
+    const { renewed } = await renewDueContracts();
     res.json({ success: true, renewed });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -165,3 +206,4 @@ router.post('/renew-due', isAdmin, async (req, res) => {
 });
 
 module.exports = router;
+module.exports.renewDueContracts = renewDueContracts;

@@ -13,6 +13,7 @@ const billingRoutes = require('./src/routes/billing');
 const calendarRoutes = require('./src/routes/calendar').router;
 const settingsRoutes = require('./src/routes/settings');
 const contractRoutes = require('./src/routes/contracts');
+const { renewDueContracts } = contractRoutes;
 
 const pool = require('./src/config/db');
 
@@ -201,32 +202,7 @@ function scheduleContractRenewal() {
   };
   const run = async () => {
     try {
-      const due = await pool.query(
-        'SELECT * FROM slot_contracts WHERE auto_renew = true AND end_date <= CURRENT_DATE'
-      );
-      for (const c of due.rows) {
-        const newStart = await pool.query(
-          "SELECT ($1::date + interval '1 day')::date AS d", [c.end_date]
-        ).then(r => r.rows[0].d);
-        const newEnd = await pool.query(
-          "SELECT ($1::date + ($2 * interval '1 month'))::date AS d", [newStart, c.duration_months]
-        ).then(r => r.rows[0].d);
-        // idempotent: אל תיצור חוזה המשך אם כבר קיים אחד שמתחיל באותו תאריך
-        // (מונע כפילות כשהתזמון רץ שוב אחרי restart או יחד עם /renew-due ידני)
-        const ins = await pool.query(
-          `INSERT INTO slot_contracts (therapist_id, start_date, duration_months, end_date, slot_rate, auto_renew, notes)
-           SELECT $1,$2,$3,$4,$5,true,$6
-           WHERE NOT EXISTS (
-             SELECT 1 FROM slot_contracts
-             WHERE therapist_id = $1 AND start_date = $2 AND duration_months = $3
-           )`,
-          [c.therapist_id, newStart, c.duration_months, newEnd, c.slot_rate, c.notes]
-        );
-        await pool.query('UPDATE slot_contracts SET auto_renew = false WHERE id = $1', [c.id]);
-        if (ins.rowCount > 0) {
-          console.log(`Contract renewed: therapist ${c.therapist_id}, new period ${newStart} - ${newEnd}`);
-        }
-      }
+      await renewDueContracts();
     } catch (e) {
       console.error('contract renewal error:', e.message);
     }
