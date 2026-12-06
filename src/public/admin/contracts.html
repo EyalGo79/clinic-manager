@@ -189,6 +189,7 @@
         <hr style="margin:12px 0;border-color:#e2e8f0;">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
           <strong style="font-size:14px;">שעות ססיה שבועיות</strong>
+          <button class="btn btn-ghost btn-sm" onclick="fillSchedule()" id="fillScheduleBtn" style="margin:0;">📅 מלא לוח ססיות</button>
         </div>
         <div id="slotsList" style="margin-bottom:10px;font-size:13px;min-height:24px;"></div>
         <div style="display:grid;grid-template-columns:1fr 1fr 1fr 1fr auto;gap:8px;align-items:end;">
@@ -523,10 +524,30 @@
       document.getElementById('sEnd').value = '';
       document.getElementById('sEndDate').value = '';
       loadSlots(currentTherapistId);
-      if (data.cancelledSessions > 0) {
-        showAlert('modalAlert', `השעה נוספה. ${data.cancelledSessions} פגישות בוטלו אוטומטית לאחר תאריך הסיום.`, 'success');
-      }
+      const parts = [];
+      if (data.createdSessions > 0) parts.push(`נוצרו ${data.createdSessions} פגישות`);
+      if (data.cancelledSessions > 0) parts.push(`${data.cancelledSessions} פגישות בוטלו לאחר תאריך הסיום`);
+      showAlert('modalAlert', parts.length ? `השעה נוספה. ${parts.join(', ')}.` : 'השעה נוספה.', 'success');
     } catch { showAlert('modalAlert', 'שגיאת רשת', 'error'); }
+  }
+
+  async function fillSchedule() {
+    if (!currentTherapistId) { showAlert('modalAlert', 'בחר מטפל תחילה', 'error'); return; }
+    const btn = document.getElementById('fillScheduleBtn');
+    btn.disabled = true;
+    const orig = btn.textContent;
+    btn.textContent = 'ממלא…';
+    try {
+      const res = await fetch(`/api/therapists/${currentTherapistId}/fill-schedule`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) { showAlert('modalAlert', data.error || 'שגיאה', 'error'); return; }
+      loadSlots(currentTherapistId);
+      const msg = data.created > 0
+        ? `הלוח מולא — נוצרו ${data.created} פגישות${data.skipped > 0 ? ` (${data.skipped} דולגו)` : ''}.`
+        : 'לא נוצרו פגישות חדשות (הלוח כבר מלא עד תאריך היעד).';
+      showAlert('modalAlert', msg, 'success');
+    } catch { showAlert('modalAlert', 'שגיאת רשת', 'error'); }
+    finally { btn.disabled = false; btn.textContent = orig; }
   }
 
   async function deleteSlot(therapistId, slotId) {

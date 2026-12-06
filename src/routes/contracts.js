@@ -4,12 +4,13 @@ const pool = require('../config/db');
 const { isAdmin } = require('../middleware/auth');
 const { round2, calcRateFromTiers, weeklyMinutesByTherapist } = require('../lib/billing');
 const { extendSeriesToDate } = require('../lib/recurring');
+const { materializeSlotSessions, cancelSessionsAfter } = require('../lib/slots');
 
 // חידוש חוזים שפגו עם auto_renew=true — פונקציה משותפת לתזמון היומי (index.js)
 // ולנקודת הקצה הידנית POST /renew-due. לכל חוזה שמתחדש:
 //   1. יוצרת רשומת חוזה-המשך לתקופה הבאה (idempotent) ומכבה auto_renew על הישן.
-//   2. מאריכה את כל סדרות הפגישות הפעילות של המטפל עד תאריך הסיום החדש,
-//      כדי שהלוח לא יישאר ריק בתקופת החידוש.
+//   2. מייצרת פגישות מהססיות השבועיות של המטפל עד האופק הכפול של החוזה המחודש,
+//      כדי שהלוח לא יישאר ריק. נפילה חזרה לסדרות אם אין ססיות פעילות.
 // מחזירה { renewed } — מספר החוזים שחודשו בפועל.
 async function renewDueContracts() {
   const due = await pool.query(
@@ -38,33 +39,37 @@ async function renewDueContracts() {
     if (ins.rowCount === 0) continue;
     renewed++;
 
-    // הארך את סדרות הפגישות הפעילות של המטפל עד תאריך הסיום החדש של החוזה.
-    // untilDate = סוף היום של end_date בשעון ישראל.
-    const untilDate = new Date(`${new Date(newEnd).toISOString().slice(0, 10)}T23:59:59+03:00`);
-    const seriesRes = await pool.query(
-      `SELECT series_id FROM sessions
-       WHERE therapist_id = $1 AND series_id IS NOT NULL AND status = 'confirmed'
-       GROUP BY series_id`,
-      [c.therapist_id]
-    );
-    if (seriesRes.rows.length === 0) {
-      console.warn(`contract renewal: therapist ${c.therapist_id} has no active series — no sessions created for ${newStart}–${newEnd}`);
-      continue;
-    }
-    for (const row of seriesRes.rows) {
-      try {
-        const { created, skipped } = await extendSeriesToDate({
-          seriesId: row.series_id,
-          therapistId: c.therapist_id,
-          untilDate,
-          mode: 'skip',
-        });
-        if (created > 0 || skipped > 0) {
-          console.log(`contract renewal: series ${row.series_id.slice(0, 8)} (therapist ${c.therapist_id}) — created ${created}, skipped ${skipped}`);
+    // ייצר פגישות מהססיות השבועיות. untilDate=null → materializeSlotSessions יחשב
+    // את האופק הכפול לפי החוזה המחודש (end_date + duration_months) דרך resolveUntilDate.
+    try {
+      const { created, skipped, perSlot } = await materializeSlotSessions({
+        therapistId: c.therapist_id,
+        mode: 'skip',
+      });
+      if (perSlot.length === 0) {
+        // אין ססיות פעילות — ננסה את מנגנון הסדרות הישן כנפילה חזרה.
+        const untilDate = new Date(`${new Date(newEnd).toISOString().slice(0, 10)}T23:59:59+03:00`);
+        const seriesRes = await pool.query(
+          `SELECT series_id FROM sessions
+           WHERE therapist_id = $1 AND series_id IS NOT NULL AND status = 'confirmed'
+           GROUP BY series_id`,
+          [c.therapist_id]
+        );
+        if (seriesRes.rows.length === 0) {
+          console.warn(`contract renewal: therapist ${c.therapist_id} has no active slots or series — no sessions created for ${newStart}–${newEnd}`);
         }
-      } catch (e) {
-        console.error(`contract renewal: extend series ${row.series_id} failed:`, e.message);
+        for (const row of seriesRes.rows) {
+          try {
+            await extendSeriesToDate({ seriesId: row.series_id, therapistId: c.therapist_id, untilDate, mode: 'skip' });
+          } catch (e) {
+            console.error(`contract renewal: extend series ${row.series_id} failed:`, e.message);
+          }
+        }
+      } else {
+        console.log(`contract renewal: therapist ${c.therapist_id} — created ${created}, skipped ${skipped} sessions from slots`);
       }
+    } catch (e) {
+      console.error(`contract renewal: materialize slots for therapist ${c.therapist_id} failed:`, e.message);
     }
     console.log(`Contract renewed: therapist ${c.therapist_id}, new period ${newStart} - ${newEnd}`);
   }
@@ -145,7 +150,17 @@ router.post('/', isAdmin, async (req, res) => {
       [therapist_id, start_date, duration_months, end_date,
        slot_rate || null, auto_renew !== false, notes || null]
     );
-    res.status(201).json(result.rows[0]);
+
+    // מלא את הלוח מהססיות השבועיות לפי האופק של החוזה החדש (best-effort).
+    let createdCount = 0;
+    try {
+      const r = await materializeSlotSessions({ therapistId: parseInt(therapist_id, 10), mode: 'skip' });
+      createdCount = r.created;
+    } catch (e) {
+      console.error('POST contract: materialize slots failed:', e.message);
+    }
+
+    res.status(201).json({ ...result.rows[0], createdSessions: createdCount });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -167,6 +182,7 @@ router.put('/:id', isAdmin, async (req, res) => {
       [newStart, newDuration]
     ).then(r => r.rows[0].end_date);
 
+    const newAutoRenew = auto_renew !== undefined ? auto_renew : existing.rows[0].auto_renew;
     const result = await pool.query(
       `UPDATE slot_contracts
        SET start_date = $1, duration_months = $2, end_date = $3,
@@ -174,11 +190,33 @@ router.put('/:id', isAdmin, async (req, res) => {
        WHERE id = $7 RETURNING *`,
       [newStart, newDuration, end_date,
        slot_rate !== undefined ? (slot_rate || null) : existing.rows[0].slot_rate,
-       auto_renew !== undefined ? auto_renew : existing.rows[0].auto_renew,
+       newAutoRenew,
        notes !== undefined ? (notes || null) : existing.rows[0].notes,
        req.params.id]
     );
-    res.json(result.rows[0]);
+
+    const therapistId = existing.rows[0].therapist_id;
+    const endOfDay = (d) => new Date(`${new Date(d).toISOString().slice(0, 10)}T23:59:59+03:00`);
+    let cancelledCount = 0;
+    let createdCount = 0;
+
+    // ביטול חידוש אוטומטי (true→false): מוחק את פגישות החיץ שנוצרו מעבר לסוף החוזה.
+    const autoRenewTurnedOff = existing.rows[0].auto_renew === true && newAutoRenew === false;
+
+    if (new Date(end_date) < new Date(existing.rows[0].end_date) || autoRenewTurnedOff) {
+      // החוזה התקצר, או בוטל החידוש — בטל פגישות עתידיות מעבר לתאריך הסיום (+מחיקה מגוגל).
+      cancelledCount = await cancelSessionsAfter(therapistId, endOfDay(end_date));
+    } else if (new Date(end_date) > new Date(existing.rows[0].end_date)) {
+      // אם החוזה הוארך — מלא קדימה מהססיות (best-effort).
+      try {
+        const r = await materializeSlotSessions({ therapistId, mode: 'skip' });
+        createdCount = r.created;
+      } catch (e) {
+        console.error('PUT contract: materialize slots failed:', e.message);
+      }
+    }
+
+    res.json({ ...result.rows[0], cancelledSessions: cancelledCount, createdSessions: createdCount });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -187,9 +225,27 @@ router.put('/:id', isAdmin, async (req, res) => {
 // DELETE /api/contracts/:id
 router.delete('/:id', isAdmin, async (req, res) => {
   try {
-    const r = await pool.query('DELETE FROM slot_contracts WHERE id = $1 RETURNING id', [req.params.id]);
+    const r = await pool.query(
+      'DELETE FROM slot_contracts WHERE id = $1 RETURNING id, therapist_id, end_date',
+      [req.params.id]
+    );
     if (!r.rows[0]) return res.status(404).json({ error: 'לא נמצא' });
-    res.json({ success: true });
+
+    // בטל פגישות עתידיות שכבר לא מכוסות ע"י חוזה. אם נותר חוזה פעיל אחר למטפל —
+    // נשמור פגישות עד תאריך הסיום המאוחר ביותר שלו; אחרת נבטל הכל מ"עכשיו".
+    const { therapist_id } = r.rows[0];
+    const remaining = await pool.query(
+      `SELECT MAX(end_date) AS max_end FROM slot_contracts
+       WHERE therapist_id = $1 AND end_date >= CURRENT_DATE`,
+      [therapist_id]
+    );
+    const coverUntil = remaining.rows[0]?.max_end;
+    const afterDate = coverUntil
+      ? new Date(`${new Date(coverUntil).toISOString().slice(0, 10)}T23:59:59+03:00`)
+      : new Date();
+    const cancelledCount = await cancelSessionsAfter(therapist_id, afterDate);
+
+    res.json({ success: true, cancelledSessions: cancelledCount });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

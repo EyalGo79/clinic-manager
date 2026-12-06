@@ -3,6 +3,7 @@ const router = express.Router();
 const pool = require('../config/db');
 const { isAdmin } = require('../middleware/auth');
 const { calcRateFromTiers, weeklyMinutesByTherapist } = require('../lib/billing');
+const { materializeSlotSessions, SlotConflictError } = require('../lib/slots');
 
 // GET /api/therapists — כל המטפלים, עם slot_cost_estimate לאלו ללא slot_rate ידני
 router.get('/', isAdmin, async (req, res) => {
@@ -178,7 +179,19 @@ router.post('/:id/slots', isAdmin, async (req, res) => {
       }
     }
 
-    res.status(201).json({ ...result.rows[0], cancelledSessions: cancelledCount });
+    let createdCount = 0;
+    try {
+      const r = await materializeSlotSessions({
+        therapistId: parseInt(req.params.id, 10),
+        slotId: result.rows[0].id,
+        mode: 'skip',
+      });
+      createdCount = r.created;
+    } catch (e) {
+      console.error('POST slot: generate sessions failed:', e.message);
+    }
+
+    res.status(201).json({ ...result.rows[0], cancelledSessions: cancelledCount, createdSessions: createdCount });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -189,7 +202,7 @@ router.patch('/:id/slots/:slotId', isAdmin, async (req, res) => {
   const { end_date } = req.body;
   try {
     const existing = await pool.query(
-      'SELECT id, day_of_week FROM therapist_slots WHERE id = $1 AND therapist_id = $2 AND active = true',
+      'SELECT id, day_of_week, start_time, end_time FROM therapist_slots WHERE id = $1 AND therapist_id = $2 AND active = true',
       [req.params.slotId, req.params.id]
     );
     if (!existing.rows[0]) return res.status(404).json({ error: 'לא נמצא' });
@@ -219,7 +232,22 @@ router.patch('/:id/slots/:slotId', isAdmin, async (req, res) => {
       }
     }
 
-    res.json({ success: true, cancelledSessions: cancelledCount });
+    // ייצר פגישות קדימה עד תאריך היעד (end_date של הססיה, אחרת לפי החוזה).
+    // mode:'abort' — קונפליקט אינטראקטיבי מוחזר כ-409.
+    let createdCount = 0;
+    try {
+      const r = await materializeSlotSessions({
+        therapistId: parseInt(req.params.id, 10),
+        slotId: parseInt(req.params.slotId, 10),
+        mode: 'abort',
+      });
+      createdCount = r.created;
+    } catch (e) {
+      if (e instanceof SlotConflictError) return res.status(409).json({ error: e.message });
+      throw e;
+    }
+
+    res.json({ success: true, cancelledSessions: cancelledCount, createdSessions: createdCount });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -233,6 +261,20 @@ router.delete('/:id/slots/:slotId', isAdmin, async (req, res) => {
       [req.params.slotId, req.params.id]
     );
     res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /api/therapists/:id/fill-schedule — מילוי ידני של הלוח מכל הססיות הפעילות
+// עד תאריך היעד (end_date של הססיה, אחרת לפי החוזה הפעיל + אופק כפול).
+router.post('/:id/fill-schedule', isAdmin, async (req, res) => {
+  try {
+    const result = await materializeSlotSessions({
+      therapistId: parseInt(req.params.id, 10),
+      mode: 'skip',
+    });
+    res.json({ success: true, ...result });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
