@@ -32,7 +32,9 @@ pool.query(`CREATE TABLE IF NOT EXISTS billing_notes (
   note TEXT NOT NULL DEFAULT '',
   updated_at TIMESTAMP DEFAULT NOW(),
   PRIMARY KEY (therapist_id, year, month)
-)`).catch(e => console.error('migration error (billing_notes):', e.message));
+)`)
+  .then(() => pool.query('ALTER TABLE billing_notes ENABLE ROW LEVEL SECURITY'))
+  .catch(e => console.error('migration error (billing_notes):', e.message));
 
 // migration: billing_adjustments.rate (תעריף מותאם לזיכוי שעות)
 pool.query('ALTER TABLE billing_adjustments ADD COLUMN IF NOT EXISTS rate DECIMAL(8,2)')
@@ -54,6 +56,46 @@ pool.query('ALTER TABLE sessions ADD COLUMN IF NOT EXISTS interval_weeks INTEGER
 pool.query('ALTER TABLE sessions ADD COLUMN IF NOT EXISTS auto_cancelled BOOLEAN NOT NULL DEFAULT false')
   .catch(e => console.error('migration error (sessions.auto_cancelled):', e.message));
 
+// migration: sessions.late_change_charge (רשומת חיוב על שינוי מאוחר — ראה lib/lateCharge.js)
+pool.query('ALTER TABLE sessions ADD COLUMN IF NOT EXISTS late_change_charge BOOLEAN NOT NULL DEFAULT false')
+  .catch(e => console.error('migration error (sessions.late_change_charge):', e.message));
+
+// migration: sessions.slot_id — סימון פגישות שנוצרו מססיה שבועית, כדי שקיצור/ביטול
+// ססיה או חוזה יבטל רק אותן (ולא פגישות חד-פעמיות או סדרות ידניות).
+// מילוי חד-פעמי (רק כשהעמודה נוספת): פגישה שאינה בסדרה ותואמת יום+שעת התחלה של ססיה
+// של אותו מטפל (עדיפות לססיה פעילה).
+(async () => {
+  try {
+    const exists = await pool.query(
+      "SELECT 1 FROM information_schema.columns WHERE table_name = 'sessions' AND column_name = 'slot_id'"
+    );
+    if (exists.rows.length) return;
+    await pool.query('ALTER TABLE sessions ADD COLUMN IF NOT EXISTS slot_id INTEGER REFERENCES therapist_slots(id) ON DELETE SET NULL');
+    const r = await pool.query(`
+      UPDATE sessions s SET slot_id = (
+        SELECT ts.id FROM therapist_slots ts
+        WHERE ts.therapist_id = s.therapist_id
+          AND ts.day_of_week = EXTRACT(DOW FROM s.start_time AT TIME ZONE 'Asia/Jerusalem')
+          AND ts.start_time = (s.start_time AT TIME ZONE 'Asia/Jerusalem')::time
+        ORDER BY ts.active DESC, ts.id DESC LIMIT 1
+      )
+      WHERE s.series_id IS NULL AND s.slot_id IS NULL`);
+    console.log(`migration: sessions.slot_id added, backfilled ${r.rowCount} rows checked`);
+  } catch (e) {
+    console.error('migration error (sessions.slot_id):', e.message);
+  }
+})();
+
+// migration: הנחה חודשית אחת לכל מטפל+חודש — מחיקת כפילויות ואינדקס ייחודי חלקי
+pool.query(`DELETE FROM billing_adjustments a USING billing_adjustments b
+            WHERE a.type = 'monthly_discount' AND b.type = 'monthly_discount'
+              AND a.therapist_id = b.therapist_id AND a.year = b.year AND a.month = b.month
+              AND a.id > b.id`)
+  .then(() => pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS uniq_monthly_discount
+                          ON billing_adjustments (therapist_id, year, month)
+                          WHERE type = 'monthly_discount'`))
+  .catch(e => console.error('migration error (uniq_monthly_discount):', e.message));
+
 // migration: billing_adjustments.type — הוספת 'manual_charge' (חיוב ידני) ל-CHECK
 pool.query('ALTER TABLE billing_adjustments DROP CONSTRAINT IF EXISTS billing_adjustments_type_check')
   .then(() => pool.query("ALTER TABLE billing_adjustments ADD CONSTRAINT billing_adjustments_type_check CHECK (type IN ('credit_hours', 'discount_amount', 'monthly_discount', 'manual_charge'))"))
@@ -72,6 +114,7 @@ pool.query(`CREATE TABLE IF NOT EXISTS slot_contracts (
   created_at TIMESTAMP DEFAULT NOW()
 )`)
   .then(() => pool.query('CREATE INDEX IF NOT EXISTS idx_slot_contracts_therapist ON slot_contracts(therapist_id)'))
+  .then(() => pool.query('ALTER TABLE slot_contracts ENABLE ROW LEVEL SECURITY'))
   .catch(e => console.error('migration error (slot_contracts):', e.message));
 
 app.set('trust proxy', 1);

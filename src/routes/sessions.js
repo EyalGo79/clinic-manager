@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const pool = require('../config/db');
 const { isAdmin, isAdminOrTherapist } = require('../middleware/auth');
-const { upsertGoogleEvent, deleteGoogleEvent, createRecurringGoogleEvent, cancelGoogleOccurrence, updateRecurringGoogleSeries } = require('./calendar');
+const { upsertGoogleEvent, deleteGoogleEvent, createRecurringGoogleEvent, cancelGoogleOccurrence, updateRecurringGoogleSeries, getSeriesGoogleId, cancelGoogleSeriesFrom } = require('./calendar');
 const {
   addWeeksIsrael,
   getConflict,
@@ -11,8 +11,23 @@ const {
   extendSeriesToDate,
   SeriesConflictError,
 } = require('../lib/recurring');
+const { isLateChange, hasStarted, applyLateChange } = require('../lib/lateCharge');
 
-const LATE_CANCEL_HOURS = 24;
+// מריץ fn(client) בתוך טרנזקציה
+async function withTransaction(fn) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
 
 // GET /api/sessions — מנהל: הכל עם פרטים. מטפל: הכל, אבל פגישות של אחרים ללא פרטים
 router.get('/', isAdminOrTherapist, async (req, res) => {
@@ -122,16 +137,26 @@ router.post('/', isAdminOrTherapist, async (req, res) => {
 
 // PUT /api/sessions/:id — עדכון פגישה
 router.put('/:id', isAdminOrTherapist, async (req, res) => {
-  const { start_time, end_time, notes, update_series, repeat_until, force } = req.body;
+  const { start_time, end_time, notes, update_series, repeat_until, force, waive_charge } = req.body;
   try {
     const existing = await pool.query('SELECT * FROM sessions WHERE id = $1', [req.params.id]);
     if (!existing.rows[0]) return res.status(404).json({ error: 'לא נמצא' });
 
     const session = existing.rows[0];
-    // מטפל יכול לערוך רק את הפגישות שלו
-    if (req.user.role === 'therapist' && req.user.id !== session.therapist_id) {
-      return res.status(403).json({ error: 'אין הרשאה' });
+    // מטפל יכול לערוך רק את הפגישות שלו, ורק פגישה פעילה שעוד לא התחילה
+    if (req.user.role === 'therapist') {
+      if (req.user.id !== session.therapist_id) {
+        return res.status(403).json({ error: 'אין הרשאה' });
+      }
+      if (session.status !== 'confirmed') {
+        return res.status(400).json({ error: 'ניתן לערוך רק פגישה פעילה' });
+      }
+      if (hasStarted(session)) {
+        return res.status(400).json({ error: 'לא ניתן לשנות פגישה שכבר התחילה או עברה' });
+      }
     }
+    // מנהל יכול לפטור מחיוב על שינוי מאוחר (כמו בביטול)
+    const adminWaive = req.user.role === 'admin' && waive_charge === true;
     const newStart = start_time || session.start_time;
     const newEnd = end_time || session.end_time;
 
@@ -168,14 +193,21 @@ router.put('/:id', isAdminOrTherapist, async (req, res) => {
         }
       }
 
-      for (const occ of futureRes.rows) {
-        const occNewStart = new Date(new Date(occ.start_time).getTime() + startDiffMs);
-        const occNewEnd = new Date(occNewStart.getTime() + durationMs);
-        await pool.query(
-          `UPDATE sessions SET start_time = $1, end_time = $2, notes = COALESCE($3, notes) WHERE id = $4`,
-          [occNewStart, occNewEnd, notes, occ.id]
-        );
-      }
+      // הזזת המופעים + חיוב על שינוי מאוחר (בפועל רק המופע הקרוב יכול להיות מאוחר) — בטרנזקציה אחת
+      const lateChargeMinutes = await withTransaction(async (client) => {
+        let charged = 0;
+        for (const occ of futureRes.rows) {
+          const occNewStart = new Date(new Date(occ.start_time).getTime() + startDiffMs);
+          const occNewEnd = new Date(occNewStart.getTime() + durationMs);
+          const { originalEnd, chargedMinutes } = await applyLateChange(client, occ, occNewStart, occNewEnd, { waive: adminWaive });
+          charged += chargedMinutes;
+          await client.query(
+            `UPDATE sessions SET start_time = $1, end_time = $2, notes = COALESCE($3, notes), original_end_time = $4 WHERE id = $5`,
+            [occNewStart, occNewEnd, notes, originalEnd, occ.id]
+          );
+        }
+        return charged;
+      });
 
       // התאריך האחרון בסדרה אחרי ההזזה (למיקום ההארכה/הקיצור)
       const lastAfterShiftRes = await pool.query(
@@ -214,11 +246,12 @@ router.put('/:id', isAdminOrTherapist, async (req, res) => {
 
       // עדכן את אירוע גוגל לסדרה (למקרה של הזזת שעות או קיצור — ההארכה כבר טיפלה בגוגל בעצמה)
       if (created === 0) {
-        const seriesRes = await pool.query(
-          `SELECT google_event_id FROM sessions WHERE series_id = $1 AND google_event_id IS NOT NULL LIMIT 1`,
-          [session.series_id]
-        );
-        const seriesGoogleId = seriesRes.rows[0]?.google_event_id;
+        // זמן ההתחלה החדש של המופע הראשון שהוזז (futureRes מחזיק את הזמנים *לפני* ההזזה)
+        const firstShiftedStart = futureRes.rows[0]
+          ? new Date(new Date(futureRes.rows[0].start_time).getTime() + startDiffMs)
+          : new Date(newStart);
+        // האירוע החוזר שמכסה את המופע הזה (לא סתם אחד מהסדרה)
+        const seriesGoogleId = await getSeriesGoogleId(session.series_id, firstShiftedStart);
         // שמר על תדירות הסדרה (שבועי/דו-שבועי) ביצירה המחודשת בגוגל
         const intervalRes = await pool.query(
           `SELECT interval_weeks FROM sessions WHERE series_id = $1 ORDER BY start_time LIMIT 1`,
@@ -234,8 +267,8 @@ router.put('/:id', isAdminOrTherapist, async (req, res) => {
         const lastOcc = lastRes.rows[0];
         const newGoogleId = await updateRecurringGoogleSeries({
           oldGoogleEventId: seriesGoogleId,
-          newStartTime: futureRes.rows[0] ? futureRes.rows[0].start_time : newStart,
-          newEndTime: new Date(new Date(futureRes.rows[0]?.start_time || newStart).getTime() + durationMs).toISOString(),
+          newStartTime: firstShiftedStart.toISOString(),
+          newEndTime: new Date(firstShiftedStart.getTime() + durationMs).toISOString(),
           repeatUntil: lastOcc ? new Date(lastOcc.start_time).toISOString().slice(0, 10) : null,
           therapistName: therapistRes2.rows[0]?.name,
           intervalWeeks: seriesInterval,
@@ -246,7 +279,7 @@ router.put('/:id', isAdminOrTherapist, async (req, res) => {
         }
       }
 
-      return res.json({ updated: futureRes.rows.length, created });
+      return res.json({ updated: futureRes.rows.length, created, late_charge_minutes: lateChargeMinutes });
     }
 
     if (!adminForce) {
@@ -256,31 +289,25 @@ router.put('/:id', isAdminOrTherapist, async (req, res) => {
       }
     }
 
-    // קיצור ברגע האחרון — שמור end_time מקורי לצורך חיוב
-    const now = new Date();
-    const sessionStart = new Date(newStart);
-    const hoursUntil = (sessionStart - now) / (1000 * 60 * 60);
-    const isLate = hoursUntil < LATE_CANCEL_HOURS && hoursUntil > -LATE_CANCEL_HOURS;
-    const originalEnd = new Date(session.end_time);
-    const newEndDate = new Date(newEnd);
-    const isShorter = newEndDate < originalEnd;
-    const keepOriginalEnd = isLate && isShorter && !session.original_end_time;
-    const originalEndToStore = keepOriginalEnd ? session.end_time : session.original_end_time || null;
-
-    const result = await pool.query(
-      `UPDATE sessions
-       SET start_time = $1, end_time = $2, notes = COALESCE($3, notes), original_end_time = $4
-       WHERE id = $5
-       RETURNING *`,
-      [newStart, newEnd, notes, originalEndToStore, req.params.id]
-    );
-    const updated = result.rows[0];
+    // שינוי מאוחר (הזזה/קיצור פחות מ-24 שעות לפני הפגישה) — הזמן המקורי שהתפנה
+    // נשמר כרשומת חיוב נפרדת, שהמנהל יכול לבטל. ראה lib/lateCharge.js.
+    const { updated, lateChargeMinutes } = await withTransaction(async (client) => {
+      const { originalEnd, chargedMinutes } = await applyLateChange(client, session, newStart, newEnd, { waive: adminWaive });
+      const result = await client.query(
+        `UPDATE sessions
+         SET start_time = $1, end_time = $2, notes = COALESCE($3, notes), original_end_time = $4
+         WHERE id = $5
+         RETURNING *`,
+        [newStart, newEnd, notes, originalEnd, req.params.id]
+      );
+      return { updated: result.rows[0], lateChargeMinutes: chargedMinutes };
+    });
     const therapistRes = await pool.query('SELECT name FROM therapists WHERE id = $1', [session.therapist_id]);
     // עדכן גוגל רק אם יש google_event_id ישיר על הפגישה (לא סדרה)
     if (updated.google_event_id) {
       upsertGoogleEvent({ ...updated, therapist_name: therapistRes.rows[0]?.name });
     }
-    res.json(updated);
+    res.json({ ...updated, late_charge_minutes: lateChargeMinutes });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -392,36 +419,43 @@ router.post('/:id/cancel', isAdminOrTherapist, async (req, res) => {
     if (req.user.role === 'therapist' && req.user.id !== session.therapist_id) {
       return res.status(403).json({ error: 'אין הרשאה' });
     }
-
-    const now = new Date();
-    const sessionStart = new Date(session.start_time);
-    const hoursUntil = (sessionStart - now) / (1000 * 60 * 60);
-    const minutesSinceBooking = (now - new Date(session.created_at)) / (1000 * 60);
-
-    // לא מחויב אם בוטל תוך שעה מרגע הזימון (גם אם פחות מ-24 שעות לפני)
-    const isLateCancel = hoursUntil < LATE_CANCEL_HOURS && hoursUntil > 0 && minutesSinceBooking > 60;
-    let newStatus = 'cancelled';
-
-    // ביטול מחויב — פחות מ-24 שעות, ורק מנהל יכול לפטור
-    if (isLateCancel && !(req.user.role === 'admin' && waive_charge)) {
-      newStatus = 'cancelled_charged';
+    if (session.status !== 'confirmed') {
+      return res.status(400).json({ error: 'הפגישה כבר בוטלה' });
+    }
+    // מטפל לא יכול לבטל פגישה שכבר התחילה/עברה (אחרת היא נעלמת מהחיוב).
+    // מנהל יכול — לתיקון טעויות.
+    if (req.user.role === 'therapist' && hasStarted(session)) {
+      return res.status(400).json({ error: 'לא ניתן לבטל פגישה שכבר התחילה או עברה' });
     }
 
-    // ביטול פגישות עתידיות בסדרה (כולל הנוכחית)
+    const adminWaive = req.user.role === 'admin' && waive_charge === true;
+    // ביטול פחות מ-24 שעות לפני — מחויב (אלא אם נקבעה בשעה האחרונה), ורק מנהל יכול לפטור
+    const isLateCancel = isLateChange(session);
+    const newStatus = isLateCancel && !adminWaive ? 'cancelled_charged' : 'cancelled';
+    const charged = newStatus === 'cancelled_charged';
+
+    // ביטול פגישות עתידיות בסדרה (כולל הנוכחית). כלל הביטול המאוחר חל על הנוכחית —
+    // המופעים הבאים רחוקים לפחות שבוע ולכן תמיד בחינם.
     if (cancel_series && session.series_id) {
-      await pool.query(
-        `UPDATE sessions SET status = 'cancelled', cancelled_at = NOW()
-         WHERE series_id = $1 AND start_time >= $2 AND status = 'confirmed'`,
-        [session.series_id, session.start_time]
-      );
-      // מחק את האירוע החוזר כולו מגוגל
-      const seriesRes = await pool.query(
-        `SELECT google_event_id FROM sessions WHERE series_id = $1 AND google_event_id IS NOT NULL LIMIT 1`,
-        [session.series_id]
-      );
-      const seriesGoogleId = seriesRes.rows[0]?.google_event_id;
-      if (seriesGoogleId) deleteGoogleEvent(seriesGoogleId);
-      return res.json({ message: 'הפגישות העתידיות בסדרה בוטלו', charged: false });
+      await withTransaction(async (client) => {
+        await client.query(
+          `UPDATE sessions SET status = 'cancelled', cancelled_at = NOW()
+           WHERE series_id = $1 AND start_time > $2 AND status = 'confirmed'`,
+          [session.series_id, session.start_time]
+        );
+        await client.query(
+          `UPDATE sessions SET status = $1, cancelled_at = NOW(), cancellation_waived = $2 WHERE id = $3`,
+          [newStatus, adminWaive, session.id]
+        );
+      });
+      // בגוגל: מסיים את הסדרה לפני המופע הזה (ההיסטוריה נשמרת) — ברקע
+      cancelGoogleSeriesFrom(session.series_id, session.start_time);
+      return res.json({
+        message: charged
+          ? 'הפגישות העתידיות בסדרה בוטלו. הפגישה הקרובה בוטלה פחות מ-24 שעות מראש — תחויב'
+          : 'הפגישות העתידיות בסדרה בוטלו',
+        charged,
+      });
     }
 
     const result = await pool.query(
@@ -429,18 +463,12 @@ router.post('/:id/cancel', isAdminOrTherapist, async (req, res) => {
        SET status = $1, cancelled_at = NOW(), cancellation_waived = $2
        WHERE id = $3
        RETURNING *`,
-      [newStatus, req.user.role === 'admin' && waive_charge ? true : false, req.params.id]
+      [newStatus, adminWaive, req.params.id]
     );
 
     // מחק/בטל מגוגל קאלנדר ברקע
     if (session.series_id) {
-      const seriesRes = await pool.query(
-        `SELECT google_event_id FROM sessions
-         WHERE series_id = $1 AND google_event_id IS NOT NULL
-         LIMIT 1`,
-        [session.series_id]
-      );
-      const seriesGoogleId = seriesRes.rows[0]?.google_event_id;
+      const seriesGoogleId = await getSeriesGoogleId(session.series_id, session.start_time);
       if (seriesGoogleId) cancelGoogleOccurrence(seriesGoogleId, session.start_time);
     } else if (session.google_event_id) {
       deleteGoogleEvent(session.google_event_id);
@@ -448,8 +476,8 @@ router.post('/:id/cancel', isAdminOrTherapist, async (req, res) => {
 
     res.json({
       session: result.rows[0],
-      charged: newStatus === 'cancelled_charged',
-      message: newStatus === 'cancelled_charged'
+      charged,
+      message: charged
         ? 'הפגישה בוטלה פחות מ-24 שעות מראש — תחויב'
         : 'הפגישה בוטלה ללא חיוב',
     });
@@ -458,13 +486,18 @@ router.post('/:id/cancel', isAdminOrTherapist, async (req, res) => {
   }
 });
 
-// POST /api/sessions/:id/waive — ביטול חיוב על פגישה מבוטלת (מנהל בלבד)
+// POST /api/sessions/:id/waive — ביטול חיוב (מנהל בלבד):
+//   * פגישה מבוטלת-מחויבת (כולל רשומת "חיוב על שינוי מאוחר") → בוטל ללא חיוב;
+//   * פגישה מאושרת עם חיוב קיצור מאוחר במנגנון הישן (original_end_time) → מחויבת לפי הזמן בפועל.
 router.post('/:id/waive', isAdmin, async (req, res) => {
   try {
     const result = await pool.query(
       `UPDATE sessions
-       SET status = 'cancelled', cancellation_waived = true
-       WHERE id = $1 AND status = 'cancelled_charged'
+       SET status = CASE WHEN status = 'cancelled_charged' THEN 'cancelled' ELSE status END,
+           cancellation_waived = CASE WHEN status = 'cancelled_charged' THEN true ELSE cancellation_waived END,
+           original_end_time = NULL
+       WHERE id = $1
+         AND (status = 'cancelled_charged' OR (status = 'confirmed' AND original_end_time IS NOT NULL))
        RETURNING *`,
       [req.params.id]
     );

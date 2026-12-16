@@ -199,21 +199,17 @@ function isPastMonth(year, month) {
   return y < now.getFullYear() || (y === now.getFullYear() && m < now.getMonth() + 1);
 }
 
-// הוסף הנחה חודשית קבועה כ-billing_adjustment אם עדיין לא קיימת
+// הוסף הנחה חודשית קבועה כ-billing_adjustment אם עדיין לא קיימת.
+// אטומי: אינדקס ייחודי חלקי (uniq_monthly_discount) + ON CONFLICT מונעים כפילות
+// גם כששתי בקשות רצות במקביל (למשל סיכום + דף מטפל).
 async function ensureMonthlyDiscount(therapistId, year, month, monthlyDiscount) {
   if (!monthlyDiscount || parseFloat(monthlyDiscount) <= 0) return;
-  const existing = await pool.query(
-    `SELECT id FROM billing_adjustments
-     WHERE therapist_id = $1 AND year = $2 AND month = $3 AND type = 'monthly_discount'`,
-    [therapistId, year, month]
+  await pool.query(
+    `INSERT INTO billing_adjustments (therapist_id, year, month, type, value, note)
+     VALUES ($1, $2, $3, 'monthly_discount', $4, 'הנחה חודשית קבועה')
+     ON CONFLICT (therapist_id, year, month) WHERE type = 'monthly_discount' DO NOTHING`,
+    [therapistId, year, month, parseFloat(monthlyDiscount)]
   );
-  if (existing.rows.length === 0) {
-    await pool.query(
-      `INSERT INTO billing_adjustments (therapist_id, year, month, type, value, note)
-       VALUES ($1, $2, $3, 'monthly_discount', $4, 'הנחה חודשית קבועה')`,
-      [therapistId, year, month, parseFloat(monthlyDiscount)]
-    );
-  }
 }
 
 // שלוף snapshot קיים מ-invoices
@@ -468,7 +464,7 @@ router.get('/:therapistId/:year/:month', isAdminOrTherapist, async (req, res) =>
     // שלוף sessions תמיד (לצורך תצוגת רשימת הפגישות)
     const [sessionsRes, allSlotsRes] = await Promise.all([
       pool.query(
-        `SELECT id, start_time, end_time, original_end_time, status,
+        `SELECT id, start_time, end_time, original_end_time, status, late_change_charge,
                 EXTRACT(EPOCH FROM (COALESCE(original_end_time, end_time) - start_time)) / 3600 AS hours
          FROM sessions
          WHERE therapist_id = $1

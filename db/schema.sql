@@ -23,8 +23,8 @@ CREATE TABLE IF NOT EXISTS therapists (
 CREATE TABLE IF NOT EXISTS sessions (
   id SERIAL PRIMARY KEY,
   therapist_id INTEGER REFERENCES therapists(id) ON DELETE SET NULL,
-  start_time TIMESTAMP NOT NULL,
-  end_time TIMESTAMP NOT NULL,
+  start_time TIMESTAMPTZ NOT NULL,
+  end_time TIMESTAMPTZ NOT NULL,
   google_event_id VARCHAR(255) UNIQUE,
   status VARCHAR(20) NOT NULL DEFAULT 'confirmed'
     CHECK (status IN ('confirmed', 'cancelled', 'cancelled_charged')),
@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   notes TEXT,
   series_id UUID,
   interval_weeks INTEGER NOT NULL DEFAULT 1, -- 1=שבועי, 2=דו-שבועי
-  original_end_time TIMESTAMP,
+  original_end_time TIMESTAMP, -- מנגנון ישן לחיוב קיצור מאוחר; חדש: late_change_charge
+  late_change_charge BOOLEAN NOT NULL DEFAULT false, -- רשומת חיוב על שינוי מאוחר (הזמן המקורי שהתפנה)
   created_at TIMESTAMP DEFAULT NOW()
 );
 
@@ -123,6 +124,12 @@ CREATE INDEX IF NOT EXISTS idx_sessions_time ON sessions(start_time, end_time);
 CREATE INDEX IF NOT EXISTS idx_invoices_therapist ON invoices(therapist_id);
 CREATE INDEX IF NOT EXISTS idx_slots_therapist ON therapist_slots(therapist_id);
 CREATE INDEX IF NOT EXISTS idx_adjustments_therapist ON billing_adjustments(therapist_id, year, month);
+-- הנחה חודשית אחת לכל מטפל+חודש
+CREATE UNIQUE INDEX IF NOT EXISTS uniq_monthly_discount ON billing_adjustments (therapist_id, year, month)
+  WHERE type = 'monthly_discount';
+
+-- פגישה שנוצרה מססיה שבועית (NULL = חד-פעמית/סדרה ידנית). מוגדר כאן כי therapist_slots נוצרת אחרי sessions.
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS slot_id INTEGER REFERENCES therapist_slots(id) ON DELETE SET NULL;
 
 CREATE TABLE IF NOT EXISTS billing_notes (
   therapist_id INTEGER REFERENCES therapists(id) ON DELETE CASCADE,
@@ -132,3 +139,15 @@ CREATE TABLE IF NOT EXISTS billing_notes (
   updated_at TIMESTAMP DEFAULT NOW(),
   PRIMARY KEY (therapist_id, year, month)
 );
+
+-- Row Level Security: block access through Supabase's public PostgREST API (anon/authenticated).
+-- The app connects as the table owner (postgres), which bypasses RLS, so no policies are needed.
+ALTER TABLE admins ENABLE ROW LEVEL SECURITY;
+ALTER TABLE therapists ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE invoices ENABLE ROW LEVEL SECURITY;
+ALTER TABLE therapist_slots ENABLE ROW LEVEL SECURITY;
+ALTER TABLE billing_adjustments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE rate_tiers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE slot_contracts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE billing_notes ENABLE ROW LEVEL SECURITY;

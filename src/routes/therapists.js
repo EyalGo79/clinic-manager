@@ -3,7 +3,7 @@ const router = express.Router();
 const pool = require('../config/db');
 const { isAdmin } = require('../middleware/auth');
 const { calcRateFromTiers, weeklyMinutesByTherapist } = require('../lib/billing');
-const { materializeSlotSessions, SlotConflictError } = require('../lib/slots');
+const { materializeSlotSessions, cancelSessionsAfter, endOfDayIsrael, SlotConflictError } = require('../lib/slots');
 
 // GET /api/therapists — כל המטפלים, עם slot_cost_estimate לאלו ללא slot_rate ידני
 router.get('/', isAdmin, async (req, res) => {
@@ -157,30 +157,8 @@ router.post('/:id/slots', isAdmin, async (req, res) => {
       [req.params.id, day_of_week, start_time, end_time, end_date || null]
     );
 
-    let cancelledCount = 0;
-    if (end_date) {
-      // בטל את כל הפגישות הבאות של המטפל באותו יום בשבוע שנופלות אחרי end_date.
-      // מחק מגוגל לפני איפוס google_event_id (כדי שחידוש עתידי לא יתנגש ב-UNIQUE).
-      const { deleteGoogleEvent } = require('./calendar');
-      const toCancel = await pool.query(
-        `SELECT id, google_event_id FROM sessions
-         WHERE therapist_id = $1 AND status = 'confirmed' AND start_time > $2
-           AND EXTRACT(DOW FROM start_time AT TIME ZONE 'Asia/Jerusalem') = $3`,
-        [req.params.id, end_date, day_of_week]
-      );
-      for (const s of toCancel.rows) {
-        if (s.google_event_id) deleteGoogleEvent(s.google_event_id);
-      }
-      const cancelled = await pool.query(
-        `UPDATE sessions
-         SET status = 'cancelled', cancelled_at = NOW(), auto_cancelled = true,
-             google_event_id = NULL
-         WHERE therapist_id = $1 AND status = 'confirmed' AND start_time > $2
-           AND EXTRACT(DOW FROM start_time AT TIME ZONE 'Asia/Jerusalem') = $3`,
-        [req.params.id, end_date, day_of_week]
-      );
-      cancelledCount = cancelled.rowCount;
-    }
+    // ססיה חדשה — אין לה עדיין פגישות לבטל; הייצור למטה כבר נעצר ב-end_date.
+    const cancelledCount = 0;
 
     let createdCount = 0;
     try {
@@ -210,33 +188,18 @@ router.patch('/:id/slots/:slotId', isAdmin, async (req, res) => {
     );
     if (!existing.rows[0]) return res.status(404).json({ error: 'לא נמצא' });
 
-    const { day_of_week } = existing.rows[0];
     await pool.query(
       'UPDATE therapist_slots SET end_date = $1 WHERE id = $2',
       [end_date || null, req.params.slotId]
     );
 
+    // בטל רק את הפגישות של הססיה הזו (slot_id) שאחרי סוף יום end_date בשעון ישראל —
+    // לא פגישות אחרות של המטפל באותו יום בשבוע, ולא את יום הסיום עצמו.
     let cancelledCount = 0;
     if (end_date) {
-      const { deleteGoogleEvent } = require('./calendar');
-      const toCancel = await pool.query(
-        `SELECT id, google_event_id FROM sessions
-         WHERE therapist_id = $1 AND status = 'confirmed' AND start_time > $2
-           AND EXTRACT(DOW FROM start_time AT TIME ZONE 'Asia/Jerusalem') = $3`,
-        [req.params.id, end_date, day_of_week]
+      cancelledCount = await cancelSessionsAfter(
+        parseInt(req.params.id, 10), endOfDayIsrael(end_date), parseInt(req.params.slotId, 10)
       );
-      for (const s of toCancel.rows) {
-        if (s.google_event_id) deleteGoogleEvent(s.google_event_id);
-      }
-      const cancelled = await pool.query(
-        `UPDATE sessions
-         SET status = 'cancelled', cancelled_at = NOW(), auto_cancelled = true,
-             google_event_id = NULL
-         WHERE therapist_id = $1 AND status = 'confirmed' AND start_time > $2
-           AND EXTRACT(DOW FROM start_time AT TIME ZONE 'Asia/Jerusalem') = $3`,
-        [req.params.id, end_date, day_of_week]
-      );
-      cancelledCount = cancelled.rowCount;
     }
 
     // ייצר פגישות קדימה עד תאריך היעד (end_date של הססיה, אחרת לפי החוזה).

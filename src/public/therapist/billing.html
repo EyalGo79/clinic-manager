@@ -132,9 +132,11 @@
         const hours = parseFloat(s.hours).toFixed(1);
         const dateStr = start.toLocaleDateString('he-IL', {weekday:'short',day:'numeric',month:'short'});
         const timeStr = start.toLocaleTimeString('he-IL', {hour:'2-digit',minute:'2-digit'});
-        const badge = s.status === 'cancelled_charged'
-          ? '<span class="badge badge-yellow">בוטל (מחויב)</span>'
-          : '<span class="badge badge-green">מאושר</span>';
+        const badge = s.late_change_charge
+          ? '<span class="badge badge-yellow">שינוי מאוחר (מחויב)</span>'
+          : s.status === 'cancelled_charged'
+            ? '<span class="badge badge-yellow">בוטל (מחויב)</span>'
+            : '<span class="badge badge-green">מאושר</span>';
         return `<tr>
           <td>${dateStr} ${timeStr}</td>
           <td>${hours} ש'</td>

@@ -418,19 +418,20 @@
         ? { start_time, end_time, notes, update_series: updateSeries, repeat_until: newRepeatUntil }
         : { therapist_id: myId, start_time, end_time, notes };
 
-      // קיצור ברגע האחרון — אם עורכים ביום הפגישה ומקצרים אותה
+      // שינוי מאוחר — הזזה/קיצור פחות מ-24 שעות לפני הפגישה: הזמן המקורי שהתפנה מחויב
       if (editId && cancelSessionData) {
         const now = new Date();
-        const sessionStart = new Date(cancelSessionData.startTime);
-        const originalEnd = new Date(cancelSessionData.originalEndTime);
+        const origStart = new Date(cancelSessionData.startTime);
+        const origEnd = new Date(cancelSessionData.originalEndTime);
+        const newStart = new Date(start_time);
         const newEnd = new Date(end_time);
-        const hoursUntil = (sessionStart - now) / (1000 * 60 * 60);
-        const isLate = hoursUntil < 24 && hoursUntil > -24; // ביום הפגישה
-        const isShorter = newEnd < originalEnd;
-        if (isLate && isShorter && !body._confirmedShorten) {
-          const origH = ((originalEnd - sessionStart) / 3600000).toFixed(1);
-          const newH  = ((newEnd - sessionStart) / 3600000).toFixed(1);
-          if (!confirm(`⚠️ אתה מקצר פגישה ביום שלה (מ-${origH} ל-${newH} שעות).\n\nהחיוב יהיה על הזמן המקורי (${origH} שעות).\nהאם להמשיך?`)) return;
+        const hoursUntil = (origStart - now) / (1000 * 60 * 60);
+        const isLate = hoursUntil < 24 && hoursUntil > 0;
+        // דקות מהזמן המקורי שלא מכוסות ע"י הזמן החדש
+        const overlap = Math.max(0, Math.min(origEnd, newEnd) - Math.max(origStart, newStart));
+        const freedMin = Math.round(((origEnd - origStart) - overlap) / 60000);
+        if (isLate && freedMin > 0) {
+          if (!confirm(`⚠️ אתה משנה פגישה פחות מ-24 שעות לפני מועדה.\n\n${freedMin} דקות מהזמן המקורי יחויבו בנוסף.\nהאם להמשיך?`)) return;
         }
       }
 

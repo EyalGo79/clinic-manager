@@ -570,14 +570,19 @@
       const dateStr = start.toLocaleDateString('he-IL', { weekday:'short', day:'numeric', month:'short' });
       const timeStr = start.toLocaleTimeString('he-IL', {hour:'2-digit',minute:'2-digit'});
       const hours = parseFloat(s.hours).toFixed(1);
-      const badge = s.status === 'cancelled_charged'
-        ? '<span class="badge badge-yellow">בוטל (מחויב)</span>'
-        : '<span class="badge badge-green">מאושר</span>';
+      const badge = s.late_change_charge
+        ? '<span class="badge badge-yellow">שינוי מאוחר (מחויב)</span>'
+        : s.status === 'cancelled_charged'
+          ? '<span class="badge badge-yellow">בוטל (מחויב)</span>'
+          : s.original_end_time
+            ? '<span class="badge badge-yellow">קוצר מאוחר (מחויב)</span>'
+            : '<span class="badge badge-green">מאושר</span>';
       const slotBadge = s.inSlot === null ? '—'
         : s.inSlot === true  ? '<span class="slot-chip">קבועה</span>'
         : s.inSlot === 'partial' ? '<span class="slot-chip" style="background:#fefcbf;color:#744210;">חלקית</span>'
         : '<span class="rate-chip">נוספת</span>';
-      const waiveBtn = s.status === 'cancelled_charged'
+      // חיוב שניתן לבטל: ביטול מחויב, חיוב על שינוי מאוחר, או קיצור מאוחר (מנגנון ישן)
+      const waiveBtn = (s.status === 'cancelled_charged' || s.original_end_time)
         ? `<button class="btn btn-ghost btn-sm" onclick="waiveCharge(${s.id})">בטל חיוב</button>`
         : '';
       return `<tr>
