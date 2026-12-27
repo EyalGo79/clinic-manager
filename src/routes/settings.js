@@ -1,7 +1,10 @@
 const express = require('express');
 const router = express.Router();
 const pool = require('../config/db');
+const { hashPassword } = require('../lib/password');
 const { isAdmin } = require('../middleware/auth');
+
+const MIN_PASSWORD_LENGTH = 12;
 
 // GET /api/settings/rate-tiers
 router.get('/rate-tiers', isAdmin, async (req, res) => {
@@ -43,7 +46,7 @@ router.put('/rate-tiers', isAdmin, async (req, res) => {
 router.get('/admins', isAdmin, async (req, res) => {
   try {
     const result = await pool.query(
-      'SELECT id, email, is_calendar_primary, refresh_token IS NOT NULL AS has_token, created_at FROM admins ORDER BY created_at'
+      'SELECT id, email, is_calendar_primary, refresh_token IS NOT NULL AS has_token, password_hash IS NOT NULL AS has_password, created_at FROM admins ORDER BY created_at'
     );
     res.json(result.rows);
   } catch (err) {
@@ -62,18 +65,41 @@ router.put('/admins/:id/calendar-primary', isAdmin, async (req, res) => {
   }
 });
 
-// POST /api/settings/admins
+// POST /api/settings/admins — אפשר עם סיסמה (משתמש שירות לכניסת מייל+סיסמה)
 router.post('/admins', isAdmin, async (req, res) => {
-  const { email } = req.body;
+  const { email, password } = req.body;
   if (!email) return res.status(400).json({ error: 'אימייל הוא שדה חובה' });
+  if (password && String(password).length < MIN_PASSWORD_LENGTH) {
+    return res.status(400).json({ error: `סיסמה חייבת להיות באורך ${MIN_PASSWORD_LENGTH} תווים לפחות` });
+  }
   try {
+    const passwordHash = password ? await hashPassword(String(password)) : null;
     const result = await pool.query(
-      'INSERT INTO admins (email) VALUES ($1) RETURNING id, email, created_at',
-      [email.trim().toLowerCase()]
+      'INSERT INTO admins (email, password_hash) VALUES ($1, $2) RETURNING id, email, password_hash IS NOT NULL AS has_password, created_at',
+      [email.trim().toLowerCase(), passwordHash]
     );
     res.status(201).json(result.rows[0]);
   } catch (err) {
     if (err.code === '23505') return res.status(409).json({ error: 'אימייל כבר קיים' });
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// PUT /api/settings/admins/:id/password — קביעה/החלפה/ביטול סיסמה (password ריק = ביטול)
+router.put('/admins/:id/password', isAdmin, async (req, res) => {
+  const { password } = req.body;
+  if (password && String(password).length < MIN_PASSWORD_LENGTH) {
+    return res.status(400).json({ error: `סיסמה חייבת להיות באורך ${MIN_PASSWORD_LENGTH} תווים לפחות` });
+  }
+  try {
+    const passwordHash = password ? await hashPassword(String(password)) : null;
+    const result = await pool.query(
+      'UPDATE admins SET password_hash = $1 WHERE id = $2 RETURNING id, email, password_hash IS NOT NULL AS has_password',
+      [passwordHash, req.params.id]
+    );
+    if (!result.rows[0]) return res.status(404).json({ error: 'מנהל לא נמצא' });
+    res.json(result.rows[0]);
+  } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });

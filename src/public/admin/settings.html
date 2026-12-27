@@ -51,10 +51,12 @@
         <div id="adminsContainer">
           <div style="color:#718096;text-align:center;padding:16px;">טוען...</div>
         </div>
-        <div style="display:flex;gap:8px;margin-top:16px;">
-          <input type="email" class="form-control" id="newAdminEmail" placeholder="אימייל מנהל חדש" style="flex:1;">
+        <div style="display:flex;gap:8px;margin-top:16px;flex-wrap:wrap;">
+          <input type="email" class="form-control" id="newAdminEmail" placeholder="אימייל מנהל חדש" style="flex:1;min-width:160px;">
+          <input type="password" class="form-control" id="newAdminPassword" placeholder="סיסמה (אופציונלי, 12+ תווים)" autocomplete="new-password" style="flex:1;min-width:160px;">
           <button class="btn btn-primary" onclick="addAdmin()">הוסף</button>
         </div>
+        <div style="font-size:12px;color:#718096;margin-top:8px;">סיסמה מאפשרת כניסה עם אימייל+סיסמה בנוסף לגוגל (למשל משתמש שירות).</div>
       </div>
     </div>
   </div>
@@ -170,6 +172,8 @@
           : `<button class="btn btn-ghost btn-sm" style="padding:2px 8px;font-size:12px;" onclick="setPrimary(${a.id})">הגדר ראשי</button>`}
         <a href="/auth/google/admin/refresh" class="btn btn-ghost btn-sm" style="padding:2px 8px;font-size:12px;text-decoration:none;"
           title="${a.has_token ? 'רענן טוקן' : 'חבר חשבון גוגל'}">${a.has_token ? '🔄 רענן טוקן' : '🔗 חבר גוגל'}</a>
+        <button class="btn btn-ghost btn-sm" style="padding:2px 8px;font-size:12px;"
+          onclick="setAdminPassword(${a.id})" title="קביעה/החלפה/ביטול סיסמת כניסה">${a.has_password ? '🔑 החלף סיסמה' : '🔑 קבע סיסמה'}</button>
         <button class="btn btn-danger btn-sm" style="padding:2px 8px;"
           onclick="deleteAdmin(${a.id})" ${a.id === currentUserId ? 'disabled title="לא ניתן למחוק את עצמך"' : ''}>✕</button>
       </div>
@@ -189,17 +193,37 @@
 
   async function addAdmin() {
     const email = document.getElementById('newAdminEmail').value.trim();
+    const password = document.getElementById('newAdminPassword').value;
     if (!email) return;
     try {
       const res = await fetch('/api/settings/admins', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email }),
+        body: JSON.stringify(password ? { email, password } : { email }),
       });
       const data = await res.json();
       if (!res.ok) { showAlert('alertBox', data.error || 'שגיאה', 'error'); return; }
       document.getElementById('newAdminEmail').value = '';
+      document.getElementById('newAdminPassword').value = '';
       showAlert('alertBox', 'המנהל נוסף בהצלחה', 'success');
+      loadAdmins();
+    } catch (e) {
+      showAlert('alertBox', 'שגיאת רשת', 'error');
+    }
+  }
+
+  async function setAdminPassword(id) {
+    const password = prompt('סיסמה חדשה (12 תווים לפחות). השאר ריק כדי לבטל כניסה עם סיסמה:');
+    if (password === null) return;
+    try {
+      const res = await fetch(`/api/settings/admins/${id}/password`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+      });
+      const data = await res.json();
+      if (!res.ok) { showAlert('alertBox', data.error || 'שגיאה', 'error'); return; }
+      showAlert('alertBox', password ? 'הסיסמה עודכנה' : 'הסיסמה בוטלה', 'success');
       loadAdmins();
     } catch (e) {
       showAlert('alertBox', 'שגיאת רשת', 'error');

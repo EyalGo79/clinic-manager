@@ -1,7 +1,33 @@
 const express = require('express');
 const router = express.Router();
 const passport = require('../config/passport');
+const pool = require('../config/db');
+const { verifyPassword } = require('../lib/password');
 const { isAdmin } = require('../middleware/auth');
+
+// כניסת מייל+סיסמה לאדמינים שיש להם סיסמה (למשל משתמש שירות).
+// שגיאה גנרית אחת לכל כשל, כדי לא לחשוף אם האימייל קיים.
+router.post('/login', async (req, res, next) => {
+  const email = String(req.body.email || '').trim().toLowerCase();
+  const password = String(req.body.password || '');
+  if (!email || !password) return res.redirect('/login?error=invalid');
+  try {
+    const result = await pool.query(
+      'SELECT * FROM admins WHERE LOWER(email) = $1 AND password_hash IS NOT NULL',
+      [email]
+    );
+    const admin = result.rows[0];
+    const ok = admin ? await verifyPassword(password, admin.password_hash) : false;
+    if (!ok) return res.redirect('/login?error=invalid');
+    const user = { ...admin, role: 'admin', access_token: null, refresh_token: null };
+    req.login(user, (err) => {
+      if (err) return next(err);
+      res.redirect('/admin');
+    });
+  } catch (err) {
+    next(err);
+  }
+});
 
 // התחברות אדמין — עם הרשאות קאלנדר
 router.get('/google/admin', passport.authenticate('google-admin', {

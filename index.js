@@ -24,6 +24,10 @@ const PORT = process.env.PORT || 3000;
 pool.query('ALTER TABLE admins ADD COLUMN IF NOT EXISTS is_calendar_primary BOOLEAN NOT NULL DEFAULT false')
   .catch(e => console.error('migration error:', e.message));
 
+// migration: admins.password_hash — כניסת מייל+סיסמה (למשל משתמש שירות), בנוסף לגוגל
+pool.query('ALTER TABLE admins ADD COLUMN IF NOT EXISTS password_hash TEXT')
+  .catch(e => console.error('migration error (admins.password_hash):', e.message));
+
 // migration: billing_notes table
 pool.query(`CREATE TABLE IF NOT EXISTS billing_notes (
   therapist_id INTEGER REFERENCES therapists(id) ON DELETE CASCADE,

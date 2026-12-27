@@ -5,6 +5,7 @@ CREATE TABLE IF NOT EXISTS admins (
   email VARCHAR(255) UNIQUE NOT NULL,
   google_id VARCHAR(255) UNIQUE,
   refresh_token TEXT,
+  password_hash TEXT, -- scrypt hash for email+password login (e.g. service user); NULL = Google only
   created_at TIMESTAMP DEFAULT NOW()
 );
 
