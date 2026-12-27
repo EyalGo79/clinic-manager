@@ -58,26 +58,14 @@
       display: none;
     }
     .error.show { display: block; }
-    .divider {
-      display: flex; align-items: center; gap: 12px;
-      color: #a0aec0; font-size: 13px; margin: 24px 0 16px;
+    .password-link {
+      display: inline-block;
+      margin-top: 20px;
+      font-size: 13px;
+      color: #a0aec0;
+      text-decoration: none;
     }
-    .divider::before, .divider::after {
-      content: ''; flex: 1; height: 1px; background: #e2e8f0;
-    }
-    .login-form { display: flex; flex-direction: column; gap: 10px; }
-    .login-form input {
-      width: 100%; padding: 12px 14px;
-      border: 2px solid #e2e8f0; border-radius: 8px;
-      font-size: 15px; font-family: inherit;
-    }
-    .login-form input:focus { outline: none; border-color: #4285f4; }
-    .btn-login {
-      width: 100%; padding: 12px 20px;
-      background: #2d3748; color: #fff; border: none; border-radius: 8px;
-      font-size: 15px; font-weight: 600; cursor: pointer; font-family: inherit;
-    }
-    .btn-login:hover { background: #1a202c; }
+    .password-link:hover { color: #718096; text-decoration: underline; }
   </style>
 </head>
 <body>
@@ -96,23 +84,13 @@
       כניסה עם Google
     </a>
     <!-- כפתור "כניסה כמנהל" הוסתר. המסלול /auth/google/admin עדיין פעיל (לחיבור/רענון קאלנדר דרך ההגדרות). -->
-    <div class="divider">או</div>
-    <form class="login-form" method="POST" action="/auth/login">
-      <input type="email" name="email" placeholder="אימייל" autocomplete="username" required>
-      <input type="password" name="password" placeholder="סיסמה" autocomplete="current-password" required>
-      <button type="submit" class="btn-login">כניסה עם סיסמה</button>
-    </form>
+    <a href="/login/password" class="password-link">כניסה עם סיסמה</a>
   </div>
   <script>
     const params = new URLSearchParams(window.location.search);
     if (params.get('error') === 'not_registered') {
       const el = document.getElementById('errorMsg');
       el.textContent = 'כתובת האימייל שלך אינה רשומה במערכת. פנה למנהל קליניקת גולן.';
-      el.classList.add('show');
-    }
-    if (params.get('error') === 'invalid') {
-      const el = document.getElementById('errorMsg');
-      el.textContent = 'אימייל או סיסמה שגויים.';
       el.classList.add('show');
     }
   </script>

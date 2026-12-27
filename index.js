@@ -208,6 +208,14 @@ app.get('/login', (req, res) => {
   res.sendFile(path.join(__dirname, 'src/public/login.html'));
 });
 
+// כניסת אימייל+סיסמה בדף נפרד (לינק קטן מדף הכניסה הראשי)
+app.get('/login/password', (req, res) => {
+  if (req.isAuthenticated()) {
+    return res.redirect(req.user.role === 'admin' ? '/admin' : '/therapist');
+  }
+  res.sendFile(path.join(__dirname, 'src/public/login-password.html'));
+});
+
 app.get(['/admin', '/admin/*path'], (req, res, next) => {
   if (!req.isAuthenticated() || req.user.role !== 'admin') return res.redirect('/login');
   next();

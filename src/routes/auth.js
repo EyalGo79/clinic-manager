@@ -10,7 +10,7 @@ const { isAdmin } = require('../middleware/auth');
 router.post('/login', async (req, res, next) => {
   const email = String(req.body.email || '').trim().toLowerCase();
   const password = String(req.body.password || '');
-  if (!email || !password) return res.redirect('/login?error=invalid');
+  if (!email || !password) return res.redirect('/login/password?error=invalid');
   try {
     const result = await pool.query(
       'SELECT * FROM admins WHERE LOWER(email) = $1 AND password_hash IS NOT NULL',
@@ -18,7 +18,7 @@ router.post('/login', async (req, res, next) => {
     );
     const admin = result.rows[0];
     const ok = admin ? await verifyPassword(password, admin.password_hash) : false;
-    if (!ok) return res.redirect('/login?error=invalid');
+    if (!ok) return res.redirect('/login/password?error=invalid');
     const user = { ...admin, role: 'admin', access_token: null, refresh_token: null };
     req.login(user, (err) => {
       if (err) return next(err);
